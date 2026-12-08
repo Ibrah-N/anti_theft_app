@@ -1,8 +1,8 @@
-# Okay let's take a back step and then re-continue with a smaller resolution then the one we currently dealing with.
-
 import asyncio
 import logging
 import threading
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 
 import firebase_admin
 from fastapi import FastAPI
@@ -11,18 +11,55 @@ from firebase_admin import credentials
 
 from app import models  # noqa: F401  (registers every model with SQLAlchemy before first use)
 from app.core.config import settings
+from app.core.logging_config import setup_logging
+from app.core.middleware import RequestContextMiddleware
+from app.core.startup_checks import run_startup_checks
 
 # Import routers
 from app.routes import alerts, auth, device, gps, vehicle, ws
+from app.services import mqtt_handlers
 from app.services.media_cleanup import start_cleanup_thread
 from app.services.mqtt_handlers import handle_mqtt_message
 from app.services.mqtt_service import mqtt_service
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s %(levelname)s %(name)s — %(message)s",
-)
+# JSON lines in production, readable text while DEBUG=True on a developer machine.
+setup_logging(json_output=not settings.DEBUG)
 logger = logging.getLogger(__name__)
+
+
+# ── Startup / shutdown ────────────────────────────────────────────────────────
+"""Everything before `yield` runs once at startup, everything after it at shutdown."""
+
+
+def _init_firebase() -> None:
+    try:
+        firebase_admin.get_app()  # already initialised (e.g. the app started twice in a test)
+    except ValueError:
+        firebase_admin.initialize_app(credentials.Certificate(settings.FIREBASE_CREDENTIALS))
+        logger.info("Firebase Admin initialized")
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    """Everything before `yield` runs once at startup, everything after it at shutdown."""
+    run_startup_checks()  # refuse to start (with a clear message) if the environment is wrong
+    _init_firebase()
+
+    # The MQTT thread cannot await, so it needs the server's event loop to hand
+    # incoming messages over to the WebSocket code.
+    mqtt_handlers.main_event_loop = asyncio.get_running_loop()
+
+    # Register the message handler BEFORE connecting, so no early message is dropped.
+    mqtt_service.set_db_callback(handle_mqtt_message)
+    threading.Thread(target=mqtt_service.connect, daemon=True).start()
+    logger.info("MQTT service starting in background thread")
+
+    start_cleanup_thread()
+
+    yield  # ← the server handles requests while we are paused here
+
+    mqtt_service.disconnect()
+    logger.info("MQTT service stopped")
 
 
 # ── App instance ──────────────────────────────────────────────────────────────
@@ -31,6 +68,7 @@ app = FastAPI(
     description="Anti-theft vehicle security system API",
     version="1.0.0",
     debug=settings.DEBUG,
+    lifespan=lifespan,
 )
 
 # ── CORS — allows Flutter app to talk to this API ────────────────────────────
@@ -41,6 +79,8 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+# Added after CORS so it is the outermost layer: the request ID covers everything.
+app.add_middleware(RequestContextMiddleware)
 
 # ── Routers ───────────────────────────────────────────────────────────────────
 app.include_router(auth.router, prefix="/api/auth", tags=["Auth"])
@@ -49,31 +89,6 @@ app.include_router(alerts.router, prefix="/api/alerts", tags=["Alerts"])
 app.include_router(gps.router, prefix="/api/gps", tags=["GPS"])
 app.include_router(device.router, prefix="/api/device", tags=["Device"])
 app.include_router(ws.router, tags=["WebSocket"])
-
-
-# ── Event Handler ──────────────────────────────────────────────────────────────
-@app.on_event("startup")
-def startup():
-    cred = credentials.Certificate("firebase_credentials.json")
-    firebase_admin.initialize_app(cred)
-    logger.info("Firebase Admin initialized")
-
-    from app.services import mqtt_handlers
-
-    mqtt_handlers.main_event_loop = asyncio.get_event_loop()
-
-    thread = threading.Thread(target=mqtt_service.connect, daemon=True)
-    thread.start()
-    mqtt_service.set_db_callback(handle_mqtt_message)
-    logger.info("MQTT service starting in background thread")
-
-    start_cleanup_thread()
-
-
-@app.on_event("shutdown")
-def shutdown():
-    mqtt_service.disconnect()
-    logger.info("MQTT service stopped")
 
 
 # ── Health check ──────────────────────────────────────────────────────────────
@@ -89,7 +104,3 @@ def health():
         "app": settings.APP_NAME,
         "mqtt_connected": mqtt_service.is_connected,
     }
-
-
-#    sudo apt install -y ffmpeg
-#    client_max_body_size 32m;

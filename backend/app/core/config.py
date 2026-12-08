@@ -1,8 +1,26 @@
 # app/core/config.py
 
+import hashlib
 import os
+import sys
+from typing import Literal
 
+from pydantic import Field, ValidationError, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+MIN_SECRET_KEY_LENGTH = 32
+
+# SHA-256 fingerprints of secrets that were once committed to git. The secrets
+# themselves are NOT stored here: a fingerprint can recognise a value but cannot be
+# turned back into it. The app refuses to start if a setting still has one of these.
+KNOWN_COMPROMISED_SECRET_HASHES = {
+    # TURN_SECRET default that was hardcoded in config.py (commit 6373aef)
+    "2e4be1c6152271f8d08347dc46f162d12614ff4cae505c3c6963ab3ef0bcd1df",
+}
+
+
+def _is_compromised(value: str) -> bool:
+    return hashlib.sha256(value.encode()).hexdigest() in KNOWN_COMPROMISED_SECRET_HASHES
 
 
 class Settings(BaseSettings):
@@ -11,9 +29,9 @@ class Settings(BaseSettings):
 
     # JWT
     SECRET_KEY: str
-    ALGORITHM: str = "HS256"
-    ACCESS_TOKEN_EXPIRE_MINUTES: int = 30
-    REFRESH_TOKEN_EXPIRE_DAYS: int = 7
+    ALGORITHM: Literal["HS256", "HS384", "HS512"] = "HS256"  # never "none"
+    ACCESS_TOKEN_EXPIRE_MINUTES: int = Field(default=30, gt=0)
+    REFRESH_TOKEN_EXPIRE_DAYS: int = Field(default=7, gt=0)
 
     # App
     APP_NAME: str = "SmartGuard"
@@ -21,7 +39,7 @@ class Settings(BaseSettings):
 
     # MQTT
     MQTT_HOST: str
-    MQTT_PORT: int = 8883
+    MQTT_PORT: int = Field(default=8883, ge=1, le=65535)
     MQTT_USERNAME: str
     MQTT_PASSWORD: str
     MQTT_CLIENT_ID: str = "smartguard_backend"
@@ -31,13 +49,17 @@ class Settings(BaseSettings):
     # secret was previously hardcoded here as a default and got committed to
     # git; treat that value as burned and rotate it again in
     # /etc/turnserver.conf + every .env that references it.)
-    TURN_SECRET: str
+    TURN_SECRET: str = Field(min_length=1)
     TURN_HOST: str = "vigilx.duckdns.org"
 
     # Camera media (snapshots / recordings) — uploaded by whichever side
     # currently holds the WebRTC video (the app today, the camera firmware
     # later), since video no longer passes through this backend at all.
     MEDIA_ROOT: str = "/var/vigilx-media"
+
+    # Firebase service-account key (push notifications). A relative path is resolved
+    # from the directory the server is started in (systemd WorkingDirectory=backend/).
+    FIREBASE_CREDENTIALS: str = "firebase_credentials.json"
     MEDIA_MIN_FREE_BYTES: int = 500 * 1024 * 1024  # refuse uploads below 500 MB free
     MEDIA_MAX_SNAPSHOT_BYTES: int = 5 * 1024 * 1024  # 5 MB
     MEDIA_MAX_RECORDING_BYTES: int = 200 * 1024 * 1024  # matches the 5-min session cap
@@ -47,6 +69,36 @@ class Settings(BaseSettings):
     CLIP_MAX_SEGMENTS: int = 40  # sanity limit on pieces per clip
     CLIP_MAX_SEGMENT_BYTES: int = 30 * 1024 * 1024  # 30 MB per piece
     CLIP_STALE_HOURS: int = 24  # abandoned partial uploads are deleted after this
+
+    # ── Validation: a wrong setting must stop the server at boot, not fail later ──
+    @field_validator("SECRET_KEY")
+    @classmethod
+    def _check_secret_key(cls, value: str) -> str:
+        if len(value) < MIN_SECRET_KEY_LENGTH:
+            raise ValueError(
+                f"must be at least {MIN_SECRET_KEY_LENGTH} characters. Generate one with: "
+                'python -c "import secrets; print(secrets.token_urlsafe(48))"'
+            )
+        if _is_compromised(value):
+            raise ValueError("is a value that was published in git. Generate a new one")
+        return value
+
+    @field_validator("TURN_SECRET")
+    @classmethod
+    def _check_turn_secret(cls, value: str) -> str:
+        if _is_compromised(value):
+            raise ValueError(
+                "is the old value that was published in git. Generate a new one with "
+                "`openssl rand -hex 32` and update /etc/turnserver.conf to match"
+            )
+        return value
+
+    @field_validator("DATABASE_URL")
+    @classmethod
+    def _check_database_url(cls, value: str) -> str:
+        if not value.startswith("postgresql"):
+            raise ValueError("must start with postgresql:// or postgresql+psycopg2://")
+        return value
 
     model_config = SettingsConfigDict(
         # Which env file to read. Tests set VIGILX_ENV_FILE="" so no file is read
@@ -60,5 +112,22 @@ class Settings(BaseSettings):
     )
 
 
+def describe_errors(exc: ValidationError) -> str:
+    """One readable line per bad setting. Never prints the values themselves (secrets)."""
+    lines = []
+    for err in exc.errors():
+        name = ".".join(str(part) for part in err["loc"]) or "settings"
+        message = err["msg"].removeprefix("Value error, ")
+        lines.append(f"  - {name}: {message}")
+    return "\n".join(lines)
+
+
+def _load_settings() -> Settings:
+    try:
+        return Settings()
+    except ValidationError as exc:
+        sys.exit("Invalid configuration (check backend/.env):\n" + describe_errors(exc))
+
+
 # Single instance imported everywhere
-settings = Settings()
+settings = _load_settings()

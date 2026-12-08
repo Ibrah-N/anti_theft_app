@@ -11,6 +11,8 @@ from firebase_admin import credentials
 
 from app import models  # noqa: F401  (registers every model with SQLAlchemy before first use)
 from app.core.config import settings
+from app.core.logging_config import setup_logging
+from app.core.middleware import RequestContextMiddleware
 
 # Import routers
 from app.routes import alerts, auth, device, gps, vehicle, ws
@@ -19,10 +21,8 @@ from app.services.media_cleanup import start_cleanup_thread
 from app.services.mqtt_handlers import handle_mqtt_message
 from app.services.mqtt_service import mqtt_service
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s %(levelname)s %(name)s — %(message)s",
-)
+# JSON lines in production, readable text while DEBUG=True on a developer machine.
+setup_logging(json_output=not settings.DEBUG)
 logger = logging.getLogger(__name__)
 
 
@@ -74,6 +74,8 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+# Added after CORS so it is the outermost layer: the request ID covers everything.
+app.add_middleware(RequestContextMiddleware)
 
 # ── Routers ───────────────────────────────────────────────────────────────────
 app.include_router(auth.router, prefix="/api/auth", tags=["Auth"])

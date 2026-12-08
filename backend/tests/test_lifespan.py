@@ -34,6 +34,7 @@ def test_startup_and_shutdown_run_through_lifespan(monkeypatch):
     fake = FakeMqtt()
     calls: list[str] = []
     monkeypatch.setattr(app_main, "mqtt_service", fake)
+    monkeypatch.setattr(app_main, "run_startup_checks", lambda: calls.append("checks"))
     monkeypatch.setattr(app_main, "_init_firebase", lambda: calls.append("firebase"))
     monkeypatch.setattr(app_main, "start_cleanup_thread", lambda: calls.append("cleanup"))
     monkeypatch.setattr(mqtt_handlers, "main_event_loop", None)  # restored after the test
@@ -43,7 +44,7 @@ def test_startup_and_shutdown_run_through_lifespan(monkeypatch):
         assert fake.connected.wait(timeout=2), "MQTT connect was never started"
         assert fake.callback is app_main.handle_mqtt_message
         assert mqtt_handlers.main_event_loop is not None
-        assert calls == ["firebase", "cleanup"]
+        assert calls == ["checks", "firebase", "cleanup"]  # checks come first
         assert not fake.disconnected  # still running while the server is up
 
     assert fake.disconnected  # shutdown ran when the server stopped

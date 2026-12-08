@@ -13,6 +13,7 @@ from app import models  # noqa: F401  (registers every model with SQLAlchemy bef
 from app.core.config import settings
 from app.core.logging_config import setup_logging
 from app.core.middleware import RequestContextMiddleware
+from app.core.startup_checks import run_startup_checks
 
 # Import routers
 from app.routes import alerts, auth, device, gps, vehicle, ws
@@ -27,17 +28,21 @@ logger = logging.getLogger(__name__)
 
 
 # ── Startup / shutdown ────────────────────────────────────────────────────────
+"""Everything before `yield` runs once at startup, everything after it at shutdown."""
+
+
 def _init_firebase() -> None:
     try:
         firebase_admin.get_app()  # already initialised (e.g. the app started twice in a test)
     except ValueError:
-        firebase_admin.initialize_app(credentials.Certificate("firebase_credentials.json"))
+        firebase_admin.initialize_app(credentials.Certificate(settings.FIREBASE_CREDENTIALS))
         logger.info("Firebase Admin initialized")
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     """Everything before `yield` runs once at startup, everything after it at shutdown."""
+    run_startup_checks()  # refuse to start (with a clear message) if the environment is wrong
     _init_firebase()
 
     # The MQTT thread cannot await, so it needs the server's event loop to hand
@@ -99,7 +104,3 @@ def health():
         "app": settings.APP_NAME,
         "mqtt_connected": mqtt_service.is_connected,
     }
-
-
-#    sudo apt install -y ffmpeg
-#    client_max_body_size 32m;

@@ -32,6 +32,9 @@ logger = logging.getLogger(__name__)
 
 
 def _init_firebase() -> None:
+    if not settings.PUSH_ENABLED:
+        logger.info("Push notifications are disabled (PUSH_ENABLED=False): Firebase not started")
+        return
     try:
         firebase_admin.get_app()  # already initialised (e.g. the app started twice in a test)
     except ValueError:
@@ -102,5 +105,6 @@ def health():
     return {
         "status": "online",
         "app": settings.APP_NAME,
+        "environment": settings.ENVIRONMENT,
         "mqtt_connected": mqtt_service.is_connected,
     }

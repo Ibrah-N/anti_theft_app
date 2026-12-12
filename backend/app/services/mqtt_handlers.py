@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 
 from firebase_admin import messaging
 
+from app.core.config import settings
 from app.core.database import SessionLocal
 from app.models.alert import Alert, AlertCategory, AlertSeverity
 from app.models.device_token import DeviceToken
@@ -36,6 +37,10 @@ def _send_push_notification(db, vehicle, title: str, body: str):
     tokens = db.query(DeviceToken).filter(DeviceToken.user_id == vehicle.owner_id).all()
 
     if not tokens:
+        return
+
+    if not settings.PUSH_ENABLED:
+        logger.info("Push disabled: would have sent %r to %d device(s)", title, len(tokens))
         return
 
     for device in tokens:

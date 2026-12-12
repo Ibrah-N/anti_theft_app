@@ -119,3 +119,9 @@ def test_json_formatter_output():
     assert ok["message"] == "héllo world"
     assert ok["request_id"] == "abc123" and ok["vehicle_id"] == 7 and ok["level"] == "INFO"
     assert "ValueError: bad" in failed["exception"]
+
+
+def test_uvicorn_colour_duplicate_is_not_added_to_json():
+    record = logging.LogRecord("uvicorn.error", logging.INFO, "f", 1, "Started %d", (1,), None)
+    record.color_message = "Started \x1b[36m%d\x1b[0m"
+    assert "color_message" not in json.loads(JsonFormatter().format(record))

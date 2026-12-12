@@ -18,7 +18,13 @@ request_id_var: ContextVar[str] = ContextVar("request_id", default="-")
 PLAIN_FORMAT = "%(asctime)s %(levelname)s %(name)s [%(request_id)s] — %(message)s"
 
 # Attributes every LogRecord has. Anything else came from `extra={...}` in a log call.
-_STANDARD_ATTRS = set(logging.makeLogRecord({}).__dict__) | {"message", "asctime", "request_id"}
+# "color_message" is uvicorn's copy of its messages with terminal colour codes in them: noise in JSON.
+_STANDARD_ATTRS = set(logging.makeLogRecord({}).__dict__) | {
+    "message",
+    "asctime",
+    "request_id",
+    "color_message",
+}
 
 
 class JsonFormatter(logging.Formatter):

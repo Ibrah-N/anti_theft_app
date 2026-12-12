@@ -1,0 +1,38 @@
+# /etc/systemd/system/vigilx-staging.service
+[Unit]
+Description=vigilX FastAPI Backend (STAGING)
+After=network.target postgresql.service mosquitto-staging.service
+
+[Service]
+User=vigilx-stg
+Group=vigilx-stg
+WorkingDirectory=/opt/vigilx-staging/repo/backend
+# Read by the app itself (app/core/config.py), so quotes and symbols behave exactly as in dev.
+Environment=VIGILX_ENV_FILE=/etc/vigilx-staging/backend.env
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/opt/vigilx-staging/venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8001 --proxy-headers
+Restart=always
+RestartSec=5
+
+# ── Protect PRODUCTION: staging shares this machine (2 GiB RAM) and must never starve it ──
+Nice=10
+CPUWeight=50
+CPUQuota=100%
+MemoryHigh=350M
+MemoryMax=450M
+MemorySwapMax=0
+TasksMax=200
+
+# ── Protect the machine FROM staging: this process may write to one folder only ──
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/vigilx-staging-media
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

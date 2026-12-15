@@ -383,6 +383,8 @@ chmod +x /etc/letsencrypt/renewal-hooks/deploy/vigilx-certs.sh
 
 The copies are needed because coturn and Mosquitto run as non-root users and can't read `/etc/letsencrypt/live/*/privkey.pem`.
 
+> **Staging update:** the deploy hook above is the *original* version. Once the staging server is set up (`docs/STAGING.md`, step 7) it is replaced by `deploy/staging/letsencrypt-deploy-hook.sh`, which looks at which certificate was renewed (`RENEWED_LINEAGE`) and only restarts the services that use it. The old version restarted production's coturn and Mosquitto no matter which certificate renewed.
+
 Check: `certbot certificates` (about 89 days) and `certbot renew --dry-run` ("all simulated renewals succeeded"). Run the dry run again any time you change the hooks.
 
 ---

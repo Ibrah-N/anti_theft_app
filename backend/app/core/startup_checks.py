@@ -28,7 +28,7 @@ logger = logging.getLogger(__name__)
 def collect_problems(cfg: Settings = settings, db_engine: Engine = engine) -> list[str]:
     problems: list[str] = []
 
-    if not Path(cfg.FIREBASE_CREDENTIALS).is_file():
+    if cfg.PUSH_ENABLED and not Path(cfg.FIREBASE_CREDENTIALS).is_file():
         problems.append(
             f"Firebase key file not found: {cfg.FIREBASE_CREDENTIALS} "
             "(relative paths start from the directory the server runs in)"

@@ -77,3 +77,19 @@ def test_protected_route_rejects_missing_and_bad_tokens(client):
     assert client.get("/api/vehicle/status").status_code in (401, 403)
     bad = {"Authorization": "Bearer not-a-real-token"}
     assert client.get("/api/vehicle/status", headers=bad).status_code == 401
+
+
+# ── /api/auth/me ──────────────────────────────────────────────────────────────
+def test_me_returns_the_logged_in_user(client, user, auth_headers):
+    response = client.get("/api/auth/me", headers=auth_headers)
+    assert response.status_code == 200
+    assert response.json()["email"] == user.email
+
+
+def test_me_requires_a_token(client):
+    assert client.get("/api/auth/me").status_code in (401, 403)
+
+
+def test_me_rejects_a_garbage_token(client):
+    response = client.get("/api/auth/me", headers={"Authorization": "Bearer not.a.token"})
+    assert response.status_code == 401

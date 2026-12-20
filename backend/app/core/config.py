@@ -5,7 +5,7 @@ import os
 import sys
 from typing import Literal
 
-from pydantic import Field, ValidationError, field_validator
+from pydantic import Field, ValidationError, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 MIN_SECRET_KEY_LENGTH = 32
@@ -33,9 +33,12 @@ class Settings(BaseSettings):
     ACCESS_TOKEN_EXPIRE_MINUTES: int = Field(default=30, gt=0)
     REFRESH_TOKEN_EXPIRE_DAYS: int = Field(default=7, gt=0)
 
-    # App
+    # APP
     APP_NAME: str = "SmartGuard"
     DEBUG: bool = True
+    # Which copy of the system this is. Shown by /health, so a test can check it is
+    # talking to the server it thinks it is. "staging" and "production" are stricter.
+    ENVIRONMENT: Literal["development", "staging", "production"] = "development"
 
     # MQTT
     MQTT_HOST: str
@@ -60,6 +63,9 @@ class Settings(BaseSettings):
     # Firebase service-account key (push notifications). A relative path is resolved
     # from the directory the server is started in (systemd WorkingDirectory=backend/).
     FIREBASE_CREDENTIALS: str = "firebase_credentials.json"
+    # False = never contact Firebase: no key file needed, pushes are only logged.
+    # Staging sets this to False so it cannot notify real phones.
+    PUSH_ENABLED: bool = True
     MEDIA_MIN_FREE_BYTES: int = 500 * 1024 * 1024  # refuse uploads below 500 MB free
     MEDIA_MAX_SNAPSHOT_BYTES: int = 5 * 1024 * 1024  # 5 MB
     MEDIA_MAX_RECORDING_BYTES: int = 200 * 1024 * 1024  # matches the 5-min session cap
@@ -99,6 +105,15 @@ class Settings(BaseSettings):
         if not value.startswith("postgresql"):
             raise ValueError("must start with postgresql:// or postgresql+psycopg2://")
         return value
+
+    @model_validator(mode="after")
+    def _shared_servers_must_not_run_in_debug(self) -> "Settings":
+        if self.ENVIRONMENT != "development" and self.DEBUG:
+            raise ValueError(
+                f"DEBUG must be False when ENVIRONMENT={self.ENVIRONMENT} "
+                "(DEBUG logs every SQL statement and shows internal errors)"
+            )
+        return self
 
     model_config = SettingsConfigDict(
         # Which env file to read. Tests set VIGILX_ENV_FILE="" so no file is read

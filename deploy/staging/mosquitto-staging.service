@@ -1,0 +1,22 @@
+# /etc/systemd/system/mosquitto-staging.service
+# A second Mosquitto process with its own config, port and users, so staging devices and
+# production devices can never see each other's messages.
+[Unit]
+Description=Mosquitto MQTT broker (STAGING)
+After=network.target
+
+[Service]
+Type=simple
+User=mosquitto
+ExecStart=/usr/sbin/mosquitto -c /etc/mosquitto-staging/mosquitto.conf
+Restart=on-failure
+RestartSec=5
+MemoryMax=100M
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/mosquitto-staging
+
+[Install]
+WantedBy=multi-user.target

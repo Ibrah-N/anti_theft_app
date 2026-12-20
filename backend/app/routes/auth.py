@@ -98,11 +98,10 @@ def refresh(payload: RefreshPayload, db: Session = Depends(get_db)):
     )
 
 
-# ── Get current user (protected route example) ────────────────────────────────
+# ── Get current user ──────────────────────────────────────────────────────────
 @router.get("/me", response_model=UserResponse)
-def get_me(db: Session = Depends(get_db), token: str = ""):
-    # TODO Step 3: replace with real JWT dependency
-    raise HTTPException(status_code=501, detail="Auth middleware coming in Step 3")
+def get_me(user: User = Depends(get_current_user)):
+    return user
 
 
 # ── Register/update FCM device token ──────────────────────────────────────────

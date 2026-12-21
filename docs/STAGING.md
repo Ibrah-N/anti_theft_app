@@ -96,13 +96,15 @@ You should see the six staging files and a `pip`. (The packages are installed la
 These are **new random values**. They are written to a root-only file and not printed.
 
 ```bash
-umask 077
-{
-  echo "DB_PASSWORD=$(openssl rand -hex 32)"
-  echo "SECRET_KEY=$(openssl rand -hex 32)"
-  echo "MQTT_PASSWORD=$(openssl rand -hex 24)"
-  echo "TURN_SECRET=$(openssl rand -hex 32)"
-} > /root/vigilx-staging-secrets.env
+(
+  umask 077    # only inside these brackets, so it doesn't affect later steps
+  {
+    echo "DB_PASSWORD=$(openssl rand -hex 32)"
+    echo "SECRET_KEY=$(openssl rand -hex 32)"
+    echo "MQTT_PASSWORD=$(openssl rand -hex 24)"
+    echo "TURN_SECRET=$(openssl rand -hex 32)"
+  } > /root/vigilx-staging-secrets.env
+)
 ls -l /root/vigilx-staging-secrets.env
 ```
 

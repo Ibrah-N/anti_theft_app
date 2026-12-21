@@ -40,6 +40,11 @@ class Settings(BaseSettings):
     # talking to the server it thinks it is. "staging" and "production" are stricter.
     ENVIRONMENT: Literal["development", "staging", "production"] = "development"
 
+    # Error tracking (Sentry). Empty = off, which is what laptops and tests want.
+    # The DSN is the project's address; treat it like a secret (anyone with it can
+    # flood the monthly quota). Production and staging use different projects.
+    SENTRY_DSN: str = ""
+
     # MQTT
     MQTT_HOST: str
     MQTT_PORT: int = Field(default=8883, ge=1, le=65535)
@@ -97,6 +102,14 @@ class Settings(BaseSettings):
                 "is the old value that was published in git. Generate a new one with "
                 "`openssl rand -hex 32` and update /etc/turnserver.conf to match"
             )
+        return value
+
+    @field_validator("SENTRY_DSN")
+    @classmethod
+    def _check_sentry_dsn(cls, value: str) -> str:
+        value = value.strip()
+        if value and not value.startswith("https://"):
+            raise ValueError("must be empty (error tracking off) or start with https://")
         return value
 
     @field_validator("DATABASE_URL")

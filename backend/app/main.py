@@ -11,6 +11,7 @@ from firebase_admin import credentials
 
 from app import models  # noqa: F401  (registers every model with SQLAlchemy before first use)
 from app.core.config import settings
+from app.core.error_tracking import init_error_tracking
 from app.core.logging_config import setup_logging
 from app.core.middleware import RequestContextMiddleware
 from app.core.startup_checks import run_startup_checks
@@ -25,6 +26,10 @@ from app.services.mqtt_service import mqtt_service
 # JSON lines in production, readable text while DEBUG=True on a developer machine.
 setup_logging(json_output=not settings.DEBUG)
 logger = logging.getLogger(__name__)
+
+# Before the app object exists, so Sentry can watch it from the first request.
+# Does nothing unless SENTRY_DSN is set.
+init_error_tracking()
 
 
 # ── Startup / shutdown ────────────────────────────────────────────────────────

@@ -36,9 +36,9 @@ as_user() { runuser -u "$RUN_AS" -- "$@"; }
 # if it overshoots, only pip is killed, not production.
 guarded() {
   if command -v systemd-run >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
-    systemd-run --quiet --scope -p MemoryMax=700M -p MemorySwapMax=0 -- "$@"
+    systemd-run --quiet --scope -p MemoryMax=700M -p MemorySwapMax=0 -- runuser -u "$RUN_AS" -- "$@"
   else
-    "$@"
+    runuser -u "$RUN_AS" -- "$@"
   fi
 }
 
@@ -68,10 +68,10 @@ DB_NAME="${DB_URL##*/}"; DB_NAME="${DB_NAME%%\?*}"
 PREV="$(as_user git -C "$REPO" rev-parse HEAD)"
 say "Fetching code (currently on ${PREV:0:10})"
 as_user git -C "$REPO" fetch --tags --prune --quiet origin
-if as_user git -C "$REPO" rev-parse --verify --quiet "$REF^{commit}" >/dev/null; then
-  TARGET="$REF"
-elif as_user git -C "$REPO" rev-parse --verify --quiet "origin/$REF^{commit}" >/dev/null; then
+if as_user git -C "$REPO" rev-parse --verify --quiet "origin/$REF^{commit}" >/dev/null; then
   TARGET="origin/$REF"
+elif as_user git -C "$REPO" rev-parse --verify --quiet "$REF^{commit}" >/dev/null; then
+  TARGET="$REF"
 else
   die "'$REF' is not a tag, branch or commit in the repository. Nothing was changed."
 fi
@@ -91,7 +91,7 @@ rollback() {
 
 # ── 3. Dependencies ──────────────────────────────────────────────────────────
 say "Installing locked dependencies"
-guarded as_user "$VENV/bin/pip" install --quiet --require-hashes -r "$BACKEND/requirements.txt" \
+guarded "$VENV/bin/pip" install --quiet --require-hashes -r "$BACKEND/requirements.txt" \
   || { rollback; die "dependency install failed"; }
 
 # ── 4. Is the machine ready? ─────────────────────────────────────────────────

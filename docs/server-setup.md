@@ -73,7 +73,7 @@ Rules the design follows:
 | Domain | `vigilx.duckdns.org` |
 | SSH | `ssh -i agies_aws.pem ubuntu@vigilx.duckdns.org`, then `sudo -i` |
 | SSH key | ED25519, `agies_aws.pem` (on your Mac only; AWS keeps no copy) |
-| Python | 3.12.3 (system), app runs in `backend/venv` |
+| Python | 3.12.3 (system). Production runs from `/root/vigilx-venv-next` (set up 2026-12-22, release 0.9). The old `backend/venv` is kept only as a rollback and can be deleted after a few quiet weeks. |
 | nginx | 1.24.0 |
 
 **AWS free plan warning:** when the credits run out or 6 months pass (~May 2027), AWS **closes the account** unless you upgrade to paid. Before then: take a backup (§17), then either upgrade or migrate. Track credits under Billing → Credits.
@@ -532,7 +532,7 @@ After=network.target postgresql.service mosquitto.service
 User=root
 WorkingDirectory=/root/anti_theft_app/backend
 EnvironmentFile=/root/anti_theft_app/backend/.env
-ExecStart=/root/anti_theft_app/backend/venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000 --proxy-headers
+ExecStart=/root/vigilx-venv-next/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000 --proxy-headers
 Restart=always
 RestartSec=5
 
@@ -677,14 +677,9 @@ DEVICE_KEY=<from POST /api/device/key>
 | Cert status | `certbot certificates` · `certbot renew --dry-run` |
 | DuckDNS status | `cat /root/duckdns/duck.log` (OK) · `dig +short vigilx.duckdns.org @1.1.1.1` |
 
-**Deploy new code:**
-```bash
-cd /root/anti_theft_app && git pull
-cd backend
-venv/bin/pip install -r requirements.txt
-venv/bin/alembic upgrade head
-systemctl restart vigilx && journalctl -u vigilx -n 30 --no-pager
-```
+**Deploy new code:** do not use a bare `git pull` any more. Follow **section 4 of `docs/WORKFLOW.md`**
+("Releasing to production"). It deploys the exact commit staging ran, takes a backup first, runs the
+startup checks before the restart, and has a rollback.
 
 **Get your own login token for Swagger/curl:** `/docs` → `POST /api/auth/login` → copy the access token → **Authorize**.
 
@@ -718,7 +713,7 @@ systemctl stop vigilx
 sudo -u postgres dropdb smartguard
 sudo -u postgres createdb -O smartguard smartguard
 sudo -u postgres pg_restore -d smartguard --no-owner --role=smartguard smartguard-YYYY-MM-DD.dump
-cd /root/anti_theft_app/backend && venv/bin/alembic upgrade head
+cd /root/anti_theft_app/backend && /root/vigilx-venv-next/bin/alembic upgrade head
 tar xzf media-YYYY-MM-DD.tgz -C /
 systemctl start vigilx
 ```

@@ -14,7 +14,7 @@ vigilX (see `docs/STAGING.md` for how it was built). Production is only updated 
 3. Server:  ssh -i agies_aws.pem ubuntu@vigilx.duckdns.org   then   sudo -i
             /opt/vigilx-staging/repo/deploy/deploy.sh main
 4. Look for: ALL CHECKS PASSED  (if STOPPED: read the table in section 3)
-5. Production: update it your usual way (SERVER-SETUP.md), with the SAME commit staging ran
+5. Production: follow section 4 below (same server, same terminal), with the SAME commit staging ran
 ```
 
 Everything below explains each step.
@@ -110,17 +110,143 @@ runuser -u vigilx-stg -- git -C /opt/vigilx-staging/repo checkout --detach origi
 
 (Do not use `git pull` in that folder. It sits on an exact commit, not on a branch, on purpose.)
 
-## 4. Updating production
+## 4. Releasing to production
 
-Only after staging passed. Update production the way you do now (`SERVER-SETUP.md`), and make
-sure it gets the **same commit** that staging ran. Staging's commit:
+**When:** staging printed `ALL CHECKS PASSED` for this change, you had a look at it, and it is a quiet
+hour. The restart takes about 10 seconds. You do not have to release every merge: batching a few
+is fine, as long as staging ran the same commit.
+
+**The rule that keeps it safe:** production gets *exactly* the commit staging ran, never "whatever
+main is now". Database changes are always *additive* (new tables or columns, nothing renamed or
+deleted), so the old code keeps working after the migration. That is why we can migrate first and
+restart after, and why going back never needs a database rollback.
+
+Do all of this as root on the server (`sudo -i`), **in one terminal window** (the `$OLD` and `$NEW`
+shortcuts live only in that window). Paste one block at a time and read the check before the next.
+
+### Step 1. Look first (changes nothing)
 
 ```bash
-runuser -u vigilx-stg -- git -C /opt/vigilx-staging/repo log --oneline -1
+cd /root/anti_theft_app
+git fetch -q origin
+NEW=$(runuser -u vigilx-stg -- git -C /opt/vigilx-staging/repo rev-parse HEAD)
+OLD=$(git rev-parse HEAD)
+echo "staging ran:   $NEW"
+echo "production on: $OLD"
+git log --oneline $OLD..$NEW | cat
+systemctl is-active vigilx
+curl -s https://vigilx.duckdns.org/health; echo
 ```
 
-When this release is the one that adds `ENVIRONMENT`, also do the "Add ENVIRONMENT=production"
-task in section 5, in the same maintenance window.
+- `NEW` asks the staging copy which commit it runs. `OLD` is what production runs now.
+- `git log OLD..NEW` lists exactly what this release brings. Read it: it should be the changes you expect.
+- **Check:** `NEW` and `OLD` differ, the list shows your changes, `active`, and health shows `"status":"online"` and `"mqtt_connected":true`.
+  If `NEW` equals `OLD` there is nothing to release.
+
+### Step 2. Safety net (before touching anything)
+
+```bash
+( umask 077
+  echo "$OLD" > /root/prod-update-old-commit.txt
+  sudo -u postgres pg_dump -Fc smartguard > /root/smartguard-before-$(date +%F-%H%M).dump )
+cat /root/prod-update-old-commit.txt
+ls -lh /root/smartguard-before-*.dump | tail -1
+```
+
+- Saves the old commit (the way back) and a copy of the database. The parentheses keep the private
+  `umask 077` from staying active in your window.
+- **Check:** the old commit is printed and the newest dump has a size above zero.
+- If this release changes `backend/.env` settings, also run `cp -a /root/anti_theft_app/backend/.env /root/backend.env.before-release`.
+
+### Step 3. Bring in the code, then run the checks (the old version is still serving customers)
+
+```bash
+cd /root/anti_theft_app
+git merge --ff-only $NEW
+git log --oneline -1
+cd backend
+git diff --stat $OLD $NEW -- requirements.txt | tail -1
+```
+
+- `--ff-only` moves production to exactly `NEW` and refuses anything unusual. The running app is
+  unaffected: it keeps running the old code from memory until the restart.
+- The last line tells you whether the packages changed. **Empty means no change; skip the next block.**
+
+Only if packages changed:
+
+```bash
+systemd-run --scope -p MemoryMax=700M -p MemorySwapMax=0 \
+  /root/vigilx-venv-next/bin/pip install --require-hashes -r requirements.txt
+```
+
+The memory limit stops a big install from starving the live app on this 2 GiB server.
+`--require-hashes` refuses any package that does not match the lock file.
+
+Then the preflight, which tests the real settings, database and files **without starting the app**:
+
+```bash
+/root/vigilx-venv-next/bin/python -m app.core.startup_checks
+echo "preflight exit code: $?"
+```
+
+- **Check:** `All startup checks passed` and `0`. **If not, stop** and use "Going back" below (just the
+  code part). The old version is still serving customers.
+
+### Step 4. Database changes
+
+```bash
+/root/vigilx-venv-next/bin/alembic upgrade head 2>&1 | tail -3
+/root/vigilx-venv-next/bin/alembic current 2>&1 | tail -1
+```
+
+- Applies the new migrations (for example, 1.1 adds three tables). Safe before the restart because
+  they only add things.
+- **Check:** `current` shows `(head)`. If nothing needed migrating, nothing is printed above it, which is fine.
+
+### Step 5. Restart and verify
+
+```bash
+systemctl restart vigilx && sleep 5
+systemctl is-active vigilx
+journalctl -u vigilx -n 30 --no-pager
+curl -s https://vigilx.duckdns.org/health; echo
+```
+
+- **Check:** `active`; the log shows `Error tracking is on (environment=production)`, MQTT connected
+  and no `Traceback` or `ERROR`; health shows `"mqtt_connected":true` and `"environment":"production"`.
+
+### Step 6. Prove it from outside
+
+From your Mac, inside `backend/` with your venv:
+
+```bash
+python scripts/smoke_test.py https://vigilx.duckdns.org --expect-env production
+```
+
+It is read-only on production (it creates no accounts). Then, on your phone: open the app, check you
+are still logged in, open a vehicle, and try one live action. For ten minutes watch for trouble:
+`journalctl -u vigilx -f` (stop with Ctrl+C) and the `vigilx-production` project in Sentry.
+
+### Going back (only if something is wrong; do not run it otherwise)
+
+```bash
+cd /root/anti_theft_app
+git reset --hard $(cat /root/prod-update-old-commit.txt)
+systemctl restart vigilx
+sleep 5; systemctl is-active vigilx; curl -s https://vigilx.duckdns.org/health; echo
+```
+
+- Puts the old code back. The new tables stay; the old code ignores them, which is why no database
+  rollback is needed.
+- If this release changed packages, also run the `pip install --require-hashes -r requirements.txt`
+  line from step 3 **after** the `git reset`, so the packages match the old code again.
+- Restoring the database from the dump is the last resort for data damage, not for a bad
+  release: follow the restore steps in `docs/server-setup.md`.
+
+### After a successful release
+
+Tell yourself what is now live: write the date and commit in your notes. The files in `/root`
+(`prod-update-old-commit.txt`, the dump) can be deleted after a week of normal running.
 
 ---
 
@@ -178,27 +304,18 @@ To delete them, use the `BEGIN ... COMMIT` block in `docs/STAGING.md`, section "
 It deletes in the right order and only touches emails that start with `smoke-` and end with
 `@example.com`.
 
-### Add `ENVIRONMENT=production` to production
+### `ENVIRONMENT=production` and `SENTRY_DSN` in production (done 2026-12-22)
 
-Why the order matters: production still runs the older code. Old code may treat an unknown setting
-as an error, so adding the line before the code update could stop production from starting at its
-next restart. Do it together with the code update:
-
-1. Update production's code, the usual way.
-2. Add the line:
+Both lines are in `/root/anti_theft_app/backend/.env`. To check them without printing the secret:
 
 ```bash
-F=/root/anti_theft_app/backend/.env
-grep -c '^ENVIRONMENT=' $F        # 0 means it is not there yet
-tail -c1 $F | xxd                 # if the last byte is not 0a, run:  echo >> $F
-echo 'ENVIRONMENT=production' >> $F
-systemctl restart vigilx
+grep -E '^(ENVIRONMENT|DEBUG)=' /root/anti_theft_app/backend/.env
+grep -c '^SENTRY_DSN=' /root/anti_theft_app/backend/.env       # must print 1
+curl -s https://vigilx.duckdns.org/health                      # must include "environment":"production"
 ```
 
-3. Check: `curl -s https://vigilx.duckdns.org/health` now includes `"environment":"production"`.
-
-If production does not come back, delete that last line from the file and restart again. The
-backup tarball in `/root` also holds the old `.env`.
+Enter the DSN with `nano`, never with a one-line command (see `docs/SENTRY.md`). Test error:
+`cd /root/anti_theft_app/backend && /root/vigilx-venv-next/bin/python -m app.core.error_tracking`
 
 ---
 

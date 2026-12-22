@@ -5,19 +5,22 @@ import uuid
 from pathlib import Path
 from typing import Literal
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.core.database import get_db
 from app.core.dependencies import get_current_user, get_current_vehicle
+from app.models.audit_event import ActorType
 from app.models.camera_media import CameraMedia, CameraMediaType
+from app.models.device import Device, DeviceStatus
 from app.models.user import User
 from app.models.vehicle import Vehicle
 from app.schemas.camera_media import CameraMediaListResponse, CameraMediaResponse
 from app.schemas.vehicle import CommandPayload, VehicleRegister, VehicleResponse
 from app.services import camera_state, turn_credentials, webrtc_signaling
+from app.services.audit import record_audit
 from app.services.mqtt_service import mqtt_service
 
 router = APIRouter()
@@ -27,6 +30,7 @@ logger = logging.getLogger(__name__)
 # ── Register vehicle ──────────────────────────────────────────────────────────
 @router.post("/register", response_model=VehicleResponse, status_code=201)
 def register_vehicle(
+    request: Request,
     payload: VehicleRegister,
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
@@ -42,7 +46,30 @@ def register_vehicle(
         device_id=payload.device_id,
     )
     db.add(vehicle)
-    db.commit()
+    db.flush()  # assigns vehicle.id; nothing is saved until the commit below
+
+    # Keep the device registry complete: every vehicle's device has a registry row.
+    # (This endpoint is replaced by the claim flow in step 2.5.)
+    device = db.query(Device).filter(Device.serial == payload.device_id).first()
+    if device is None:
+        db.add(
+            Device(
+                serial=payload.device_id,
+                hardware_revision="prototype",
+                status=DeviceStatus.ACTIVE.value,
+            )
+        )
+    record_audit(
+        db,
+        action="vehicle.registered",
+        actor_type=ActorType.USER,
+        actor_id=user.id,
+        target_type="device",
+        target_id=payload.device_id,
+        ip=request.client.host if request.client else None,
+        details={"vehicle_id": vehicle.id},
+    )
+    db.commit()  # vehicle, registry row and audit entry are saved together, or not at all
     db.refresh(vehicle)
     return vehicle
 

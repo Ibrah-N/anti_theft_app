@@ -76,6 +76,7 @@ from app.core import database  # noqa: E402
 from app.core.database import get_db  # noqa: E402
 from app.core.security import create_access_token, hash_password  # noqa: E402
 from app.main import app  # noqa: E402
+from app.models.device import Device, DeviceStatus  # noqa: E402
 from app.models.user import User  # noqa: E402
 from app.models.vehicle import Vehicle  # noqa: E402
 from app.routes import ws as ws_routes  # noqa: E402
@@ -225,6 +226,8 @@ def make_vehicle(db) -> Callable[..., Vehicle]:
         values.update(overrides)
         vehicle = Vehicle(**values)
         db.add(vehicle)
+        # Every vehicle's device is in the device registry too, as in the real app.
+        db.add(Device(serial=vehicle.device_id, status=DeviceStatus.ACTIVE.value))
         db.commit()
         db.refresh(vehicle)
         return vehicle

@@ -19,6 +19,7 @@ def _cert(device: Device, **overrides) -> DeviceCertificate:
     now = datetime.now(UTC)
     values = {
         "device_id": device.id,
+        "purpose": "operating",
         "cert_serial": "01",
         "fingerprint_sha256": FINGERPRINT,
         "not_before": now,

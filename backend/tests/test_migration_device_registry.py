@@ -13,7 +13,6 @@ from sqlalchemy.orm import Session
 
 from alembic import command
 from alembic.config import Config
-from app.models.user import User
 from app.models.vehicle import Vehicle
 from tests.conftest import _TEST_PASSWORD_HASH, BACKEND_DIR, test_engine
 
@@ -49,17 +48,19 @@ def old_schema() -> Iterator[Config]:
 
 def _make_vehicles(*device_ids: str) -> None:
     with Session(test_engine) as s:
-        owner = User(
-            email="migration@example.com",
-            full_name="Migration",
-            hashed_password=_TEST_PASSWORD_HASH,
-        )
-        s.add(owner)
-        s.flush()
+        # Raw SQL on purpose: this runs on the schema as it was at 1.1, before users.role existed,
+        # so the current User model (which names that column) cannot be used here.
+        owner_id = s.execute(
+            text(
+                "INSERT INTO users (email, full_name, hashed_password, is_active, is_verified, created_at) "
+                "VALUES ('migration@example.com', 'Migration', :pw, true, false, now()) RETURNING id"
+            ),
+            {"pw": _TEST_PASSWORD_HASH},
+        ).scalar_one()
         for n, device_id in enumerate(device_ids):
             s.add(
                 Vehicle(
-                    owner_id=owner.id,
+                    owner_id=owner_id,
                     name=f"Car {n}",
                     reg_number=f"MIG-{n}",
                     device_id=device_id,

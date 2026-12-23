@@ -32,6 +32,8 @@ class Settings(BaseSettings):
     ALGORITHM: Literal["HS256", "HS384", "HS512"] = "HS256"  # never "none"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = Field(default=30, gt=0)
     REFRESH_TOKEN_EXPIRE_DAYS: int = Field(default=7, gt=0)
+    # Admin and factory accounts get short tokens and no refresh token: a stolen one dies quickly.
+    PRIVILEGED_TOKEN_MINUTES: int = Field(default=15, gt=0, le=60)
 
     # APP
     APP_NAME: str = "SmartGuard"

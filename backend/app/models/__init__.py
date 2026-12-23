@@ -4,10 +4,10 @@ from app.models.alert import Alert
 from app.models.audit_event import ActorType, AuditEvent
 from app.models.camera_media import CameraMedia, CameraMediaSource, CameraMediaType
 from app.models.clip_upload import ClipUpload, ClipUploadStatus
-from app.models.device import Device, DeviceCertificate, DeviceStatus
+from app.models.device import CertificatePurpose, Device, DeviceCertificate, DeviceStatus
 from app.models.device_token import DeviceToken
 from app.models.gps_reading import GPSReading
-from app.models.user import User
+from app.models.user import User, UserRole
 from app.models.vehicle import Vehicle
 
 __all__ = [
@@ -18,6 +18,8 @@ __all__ = [
     "DeviceToken",
     "Device",
     "DeviceCertificate",
+    "CertificatePurpose",
+    "UserRole",
     "DeviceStatus",
     "AuditEvent",
     "ActorType",

@@ -35,6 +35,15 @@ class Settings(BaseSettings):
     # Admin and factory accounts get short tokens and no refresh token: a stolen one dies quickly.
     PRIVILEGED_TOKEN_MINUTES: int = Field(default=15, gt=0, le=60)
 
+    # LOGIN THROTTLING: failed logins counted over a sliding window (see services/login_throttle.py)
+    LOGIN_THROTTLE_WINDOW_MINUTES: int = Field(default=15, gt=0, le=1440)
+    LOGIN_LIMIT_PER_ACCOUNT_AND_IP: int = Field(default=5, gt=0)
+    LOGIN_LIMIT_PER_IP: int = Field(default=30, gt=0)
+    LOGIN_LIMIT_PER_ACCOUNT: int = Field(default=20, gt=0)
+    # Admin and factory accounts are stricter.
+    LOGIN_LIMIT_PER_ACCOUNT_AND_IP_PRIVILEGED: int = Field(default=3, gt=0)
+    LOGIN_LIMIT_PER_ACCOUNT_PRIVILEGED: int = Field(default=10, gt=0)
+
     # APP
     APP_NAME: str = "SmartGuard"
     DEBUG: bool = True

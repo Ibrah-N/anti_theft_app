@@ -7,6 +7,7 @@ from app.models.clip_upload import ClipUpload, ClipUploadStatus
 from app.models.device import CertificatePurpose, Device, DeviceCertificate, DeviceStatus
 from app.models.device_token import DeviceToken
 from app.models.gps_reading import GPSReading
+from app.models.login_failure import LoginFailure
 from app.models.user import User, UserRole
 from app.models.vehicle import Vehicle
 
@@ -16,6 +17,7 @@ __all__ = [
     "Alert",
     "GPSReading",
     "DeviceToken",
+    "LoginFailure",
     "Device",
     "DeviceCertificate",
     "CertificatePurpose",

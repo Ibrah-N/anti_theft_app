@@ -1,7 +1,10 @@
-from fastapi import APIRouter, Depends, HTTPException, status
+from datetime import timedelta
+
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
+from app.core.config import settings
 from app.core.database import get_db
 from app.core.dependencies import get_current_user
 from app.core.security import (
@@ -10,9 +13,11 @@ from app.core.security import (
     hash_password,
     verify_password,
 )
+from app.models.audit_event import ActorType
 from app.models.device_token import DeviceToken
-from app.models.user import User
+from app.models.user import User, UserRole
 from app.schemas.auth import TokenResponse, UserLogin, UserRegister, UserResponse
+from app.services.audit import client_ip, record_audit
 
 router = APIRouter()
 
@@ -42,10 +47,21 @@ def register(payload: UserRegister, db: Session = Depends(get_db)):
 
 # ── Login ─────────────────────────────────────────────────────────────────────
 @router.post("/login", response_model=TokenResponse)
-def login(payload: UserLogin, db: Session = Depends(get_db)):
+def login(request: Request, payload: UserLogin, db: Session = Depends(get_db)):
     # Find user
     user = db.query(User).filter(User.email == payload.email).first()
     if not user or not verify_password(payload.password, user.hashed_password):
+        if user is not None and user.role != UserRole.USER:
+            # Someone is guessing a privileged account's password: leave a trace.
+            record_audit(
+                db,
+                action="auth.privileged_login_failed",
+                actor_type=ActorType.USER,
+                actor_id=user.id,
+                ip=client_ip(request),
+                details={"role": user.role},
+            )
+            db.commit()
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid email or password"
         )
@@ -55,6 +71,24 @@ def login(payload: UserLogin, db: Session = Depends(get_db)):
 
     # Generate tokens
     token_data = {"sub": str(user.id)}
+    if user.role != UserRole.USER:
+        # Admin and factory: a short access token and NO refresh token. Logging in again is
+        # the price of a stolen token being useless within minutes.
+        record_audit(
+            db,
+            action="auth.privileged_login",
+            actor_type=ActorType.USER,
+            actor_id=user.id,
+            ip=client_ip(request),
+            details={"role": user.role},
+        )
+        db.commit()
+        return TokenResponse(
+            access_token=create_access_token(
+                token_data, timedelta(minutes=settings.PRIVILEGED_TOKEN_MINUTES)
+            ),
+            refresh_token=None,
+        )
     return TokenResponse(
         access_token=create_access_token(token_data),
         refresh_token=create_refresh_token(token_data),
@@ -89,6 +123,12 @@ def refresh(payload: RefreshPayload, db: Session = Depends(get_db)):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="User not found or disabled",
+        )
+
+    if user.role != UserRole.USER:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Privileged accounts must log in again",
         )
 
     new_token_data = {"sub": str(user.id)}

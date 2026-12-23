@@ -9,6 +9,7 @@ action it describes, so the log can never say something happened that was rolled
 
 from typing import Any
 
+from fastapi import Request
 from sqlalchemy.orm import Session
 
 from app.models.audit_event import ActorType, AuditEvent
@@ -48,3 +49,8 @@ def record_audit(
     )
     db.add(event)
     return event
+
+
+def client_ip(request: Request) -> str | None:
+    """The caller's address. Behind nginx, uvicorn's --proxy-headers makes this the real client."""
+    return request.client.host if request.client else None

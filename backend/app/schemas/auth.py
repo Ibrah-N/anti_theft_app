@@ -22,7 +22,8 @@ class UserLogin(BaseModel):
 # ── Token response ────────────────────────────────────────────────────────────
 class TokenResponse(BaseModel):
     access_token: str
-    refresh_token: str
+    # None for admin and factory accounts: they must log in again when the short token ends.
+    refresh_token: str | None = None
     token_type: str = "bearer"
 
 
@@ -34,6 +35,7 @@ class UserResponse(BaseModel):
     full_name: str
     is_active: bool
     is_verified: bool
+    role: str
     created_at: datetime
 
     model_config = {"from_attributes": True}

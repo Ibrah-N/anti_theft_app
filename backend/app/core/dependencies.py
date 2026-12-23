@@ -1,13 +1,17 @@
 # app/core/dependencies.py
 
-from fastapi import Depends, HTTPException, status
+from collections.abc import Callable
+
+from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.core.security import decode_token
-from app.models.user import User
+from app.models.audit_event import ActorType
+from app.models.user import User, UserRole
 from app.models.vehicle import Vehicle
+from app.services.audit import client_ip, record_audit
 
 bearer_scheme = HTTPBearer()
 
@@ -54,6 +58,39 @@ def get_current_user(
         )
 
     return user
+
+
+# ── Only some roles may call a route ──────────────────────────────────────────
+def require_role(*roles: UserRole) -> Callable[..., User]:
+    """Use as `Depends(require_role(UserRole.FACTORY))`.
+
+    The role is read from the database on every request (get_current_user), so demoting or
+    disabling an account takes effect immediately, not when its token expires. A refused
+    attempt is written to the audit log: someone with a valid login probing privileged routes.
+    """
+    allowed = {role.value for role in roles}
+
+    def check(
+        request: Request,
+        user: User = Depends(get_current_user),
+        db: Session = Depends(get_db),
+    ) -> User:
+        if user.role not in allowed:
+            record_audit(
+                db,
+                action="authz.denied",
+                actor_type=ActorType.USER,
+                actor_id=user.id,
+                target_type="route",
+                target_id=request.url.path,
+                ip=client_ip(request),
+                details={"role": user.role, "required": sorted(allowed)},
+            )
+            db.commit()
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not allowed")
+        return user
+
+    return check
 
 
 # ── Load the current user's vehicle ───────────────────────────────────────────

@@ -24,6 +24,15 @@ class DeviceStatus(StrEnum):
     RETIRED = "retired"  # permanently out of service
 
 
+class CertificatePurpose(StrEnum):
+    """Which of the two identities a certificate is (see docs/PKI.md)."""
+
+    BIRTH = "birth"  # from the factory; may only talk to the enrollment endpoint
+    OPERATING = "operating"  # daily use; accepted by the broker and the device API
+
+
+_PURPOSE_VALUES = ", ".join(f"'{p.value}'" for p in CertificatePurpose)
+
 # A CHECK constraint (not a Postgres ENUM type): adding a status later is a simple
 # constraint change, while changing an ENUM type is awkward and has bitten us before.
 _STATUS_VALUES = ", ".join(f"'{s.value}'" for s in DeviceStatus)
@@ -62,6 +71,7 @@ class DeviceCertificate(Base):
     __tablename__ = "device_certificates"
     __table_args__ = (
         CheckConstraint("not_after > not_before", name="ck_device_certificates_validity"),
+        CheckConstraint(f"purpose IN ({_PURPOSE_VALUES})", name="ck_device_certificates_purpose"),
         # Lower-case hex SHA-256, exactly 64 characters.
         CheckConstraint(
             "fingerprint_sha256 ~ '^[0-9a-f]{64}$'", name="ck_device_certificates_fingerprint"
@@ -73,6 +83,7 @@ class DeviceCertificate(Base):
     device_id: Mapped[int] = mapped_column(
         ForeignKey("devices.id", ondelete="RESTRICT"), nullable=False, index=True
     )
+    purpose: Mapped[str] = mapped_column(String(20), nullable=False)
     cert_serial: Mapped[str] = mapped_column(String(64), nullable=False)
     fingerprint_sha256: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
     not_before: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)

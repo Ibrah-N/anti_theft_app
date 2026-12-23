@@ -17,6 +17,7 @@ from app.models.audit_event import ActorType
 from app.models.device_token import DeviceToken
 from app.models.user import User, UserRole
 from app.schemas.auth import TokenResponse, UserLogin, UserRegister, UserResponse
+from app.services import login_throttle
 from app.services.audit import client_ip, record_audit
 
 router = APIRouter()
@@ -50,7 +51,22 @@ def register(payload: UserRegister, db: Session = Depends(get_db)):
 def login(request: Request, payload: UserLogin, db: Session = Depends(get_db)):
     # Find user
     user = db.query(User).filter(User.email == payload.email).first()
+    ip = client_ip(request)
+    privileged = user is not None and user.role != UserRole.USER
+
+    # Too many wrong passwords recently? Refuse before even testing this one (429).
+    login_throttle.check(db, email=payload.email, ip=ip, privileged=privileged)
+
     if not user or not verify_password(payload.password, user.hashed_password):
+        # Count it (unknown emails too, so existence is not revealed by the limits).
+        login_throttle.record_failure(
+            db,
+            email=payload.email,
+            ip=ip,
+            user_id=user.id if user else None,
+            privileged=privileged,
+        )
+        db.commit()
         if user is not None and user.role != UserRole.USER:
             # Someone is guessing a privileged account's password: leave a trace.
             record_audit(
@@ -65,6 +81,10 @@ def login(request: Request, payload: UserLogin, db: Session = Depends(get_db)):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid email or password"
         )
+
+    # Correct password: forget this account + IP's earlier mistakes.
+    login_throttle.clear_pair(db, email=payload.email, ip=ip)
+    db.commit()
 
     if not user.is_active:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Account is disabled")

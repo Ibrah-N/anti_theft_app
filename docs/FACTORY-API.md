@@ -79,4 +79,4 @@ location /api/factory/ {
 }
 ```
 
-* Admin and factory accounts use strong unique passwords from the password manager; login throttling arrives in 1.3b.
+* Admin and factory accounts use strong unique passwords from the password manager.

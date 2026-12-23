@@ -62,6 +62,8 @@ backend/.env.*
 *.pem
 *.key
 *.p12
+*.pfx
+vigilx-pki/
 
 # CI coverage output
 .coverage

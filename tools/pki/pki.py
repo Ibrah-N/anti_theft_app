@@ -1,0 +1,325 @@
+"""vigilX private CA: the shared building blocks.
+
+Three levels per environment (staging and production never share anything):
+
+    Root CA  (20 years, kept OFFLINE, signs only the two CAs below)
+     ├── Enrollment CA (10 years): signs "birth" certificates. A birth certificate can ONLY talk to
+     │                              the enrollment endpoint, to obtain an operating certificate.
+     └── Operating CA  (5 years):  signs "operating" certificates, the ones the MQTT broker and the
+                                   device API accept. Short-lived (1 year) and renewable.
+
+Why two issuing CAs: a revoked or expired operating certificate must not brick a device in a
+customer's car. The device falls back to its birth certificate and asks for a new operating
+certificate. See docs/PKI.md for the whole lifecycle.
+
+Rules this module enforces for every certificate it creates:
+  * ECDSA P-256 with SHA-256 (the only curve the secure chips in the plan support).
+  * The environment name is part of the certificate subject, and a CA refuses to sign for a
+    different environment, so a staging chain can never be built under a production root.
+  * A certificate never outlives its issuer.
+  * Private keys are encrypted with a passphrase, written with mode 0600, never overwritten,
+    and never printed.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import os
+from dataclasses import dataclass
+from enum import StrEnum
+from pathlib import Path
+
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.x509.oid import NameOID
+
+ENVIRONMENTS = ("staging", "production")
+ORGANIZATION = "AGIES"
+MIN_PASSPHRASE_LENGTH = 16
+BACKDATE = dt.timedelta(minutes=5)  # tolerate small clock differences between machines
+
+
+class Purpose(StrEnum):
+    ROOT = "root"
+    ENROLLMENT = "enrollment"
+    OPERATING = "operating"
+
+
+# Lifetimes in days (leap days included).
+VALIDITY_DAYS = {
+    Purpose.ROOT: 20 * 365 + 5,
+    Purpose.ENROLLMENT: 10 * 365 + 2,
+    Purpose.OPERATING: 5 * 365 + 1,
+}
+
+
+class PkiError(Exception):
+    """A rule was broken. The message is safe to show to the user (it never holds secrets)."""
+
+
+# ── names ────────────────────────────────────────────────────────────────────
+def ca_name(env: str, purpose: Purpose, generation: int = 1) -> x509.Name:
+    _check_env(env)
+    if purpose is Purpose.ROOT:
+        common_name = f"{ORGANIZATION} Root CA - {env}"
+    else:
+        common_name = f"{ORGANIZATION} {purpose.value.capitalize()} CA G{generation} - {env}"
+    return x509.Name(
+        [
+            x509.NameAttribute(NameOID.ORGANIZATION_NAME, ORGANIZATION),
+            x509.NameAttribute(NameOID.ORGANIZATIONAL_UNIT_NAME, env),
+            x509.NameAttribute(NameOID.COMMON_NAME, common_name),
+        ]
+    )
+
+
+def environment_of(cert: x509.Certificate) -> str | None:
+    """The environment written into a certificate's subject (its OU), if any."""
+    values = cert.subject.get_attributes_for_oid(NameOID.ORGANIZATIONAL_UNIT_NAME)
+    return str(values[0].value) if values else None
+
+
+def _check_env(env: str) -> None:
+    if env not in ENVIRONMENTS:
+        raise PkiError(f"environment must be one of {ENVIRONMENTS}, not {env!r}")
+
+
+# ── keys and certificates ────────────────────────────────────────────────────
+def new_private_key() -> ec.EllipticCurvePrivateKey:
+    return ec.generate_private_key(ec.SECP256R1())
+
+
+def _validity(days: int, not_after_limit: dt.datetime | None, now: dt.datetime):
+    not_before = now - BACKDATE
+    not_after = now + dt.timedelta(days=days)
+    if not_after_limit is not None and not_after > not_after_limit:
+        raise PkiError(
+            f"requested validity ends {not_after:%Y-%m-%d}, after the issuer expires "
+            f"({not_after_limit:%Y-%m-%d}). A certificate must never outlive its issuer: "
+            "create a new issuing CA generation first."
+        )
+    return not_before, not_after
+
+
+def create_root(
+    env: str,
+    key: ec.EllipticCurvePrivateKey,
+    *,
+    now: dt.datetime | None = None,
+    days: int | None = None,
+) -> x509.Certificate:
+    """A self-signed root. path_length=1 so it can sign CAs, but those CAs cannot sign CAs."""
+    now = now or dt.datetime.now(dt.UTC)
+    name = ca_name(env, Purpose.ROOT)
+    not_before, not_after = _validity(days or VALIDITY_DAYS[Purpose.ROOT], None, now)
+    return (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(not_before)
+        .not_valid_after(not_after)
+        .add_extension(x509.BasicConstraints(ca=True, path_length=1), critical=True)
+        .add_extension(_ca_key_usage(), critical=True)
+        .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()), critical=False)
+        .sign(key, hashes.SHA256())
+    )
+
+
+def create_issuing(
+    env: str,
+    purpose: Purpose,
+    key: ec.EllipticCurvePrivateKey,
+    issuer_cert: x509.Certificate,
+    issuer_key: ec.EllipticCurvePrivateKey,
+    *,
+    generation: int = 1,
+    now: dt.datetime | None = None,
+    days: int | None = None,
+) -> x509.Certificate:
+    """An enrollment or operating CA, signed by the root. path_length=0: it cannot create CAs."""
+    if purpose is Purpose.ROOT:
+        raise PkiError("use create_root for a root CA")
+    if generation < 1:
+        raise PkiError("generation must be 1 or higher")
+    if environment_of(issuer_cert) != env:
+        raise PkiError(
+            f"refusing to sign: the issuer belongs to environment {environment_of(issuer_cert)!r}, "
+            f"not {env!r}. Staging and production must never be mixed."
+        )
+    if issuer_cert.public_key() != issuer_key.public_key():
+        raise PkiError("the issuer key does not match the issuer certificate")
+
+    now = now or dt.datetime.now(dt.UTC)
+    not_before, not_after = _validity(
+        days or VALIDITY_DAYS[purpose], issuer_cert.not_valid_after_utc, now
+    )
+    return (
+        x509.CertificateBuilder()
+        .subject_name(ca_name(env, purpose, generation))
+        .issuer_name(issuer_cert.subject)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(not_before)
+        .not_valid_after(not_after)
+        .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+        .add_extension(_ca_key_usage(), critical=True)
+        .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()), critical=False)
+        .add_extension(
+            x509.AuthorityKeyIdentifier.from_issuer_public_key(issuer_cert.public_key()),
+            critical=False,
+        )
+        .sign(issuer_key, hashes.SHA256())
+    )
+
+
+def _ca_key_usage() -> x509.KeyUsage:
+    # A CA may sign certificates and revocation lists, and nothing else.
+    return x509.KeyUsage(
+        digital_signature=False,
+        content_commitment=False,
+        key_encipherment=False,
+        data_encipherment=False,
+        key_agreement=False,
+        key_cert_sign=True,
+        crl_sign=True,
+        encipher_only=False,
+        decipher_only=False,
+    )
+
+
+def fingerprint(cert: x509.Certificate) -> str:
+    """SHA-256 fingerprint as lower-case hex: how a certificate is identified everywhere."""
+    return cert.fingerprint(hashes.SHA256()).hex()
+
+
+# ── passphrases ──────────────────────────────────────────────────────────────
+def check_passphrase(passphrase: str) -> None:
+    if len(passphrase) < MIN_PASSPHRASE_LENGTH:
+        raise PkiError(
+            f"the passphrase must be at least {MIN_PASSPHRASE_LENGTH} characters "
+            "(use a few random words)"
+        )
+
+
+# ── files ────────────────────────────────────────────────────────────────────
+def inside_git_repo(path: Path) -> bool:
+    """True if `path` is inside a git working copy: keys must never live in one."""
+    return any((parent / ".git").exists() for parent in [path.resolve(), *path.resolve().parents])
+
+
+def prepare_output_dir(path: Path) -> Path:
+    path = path.expanduser()
+    if inside_git_repo(path):
+        raise PkiError(f"{path} is inside a git repository. Keys must live outside the repo.")
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(path, 0o700)
+    return path
+
+
+def _write_new(path: Path, data: bytes, mode: int) -> None:
+    """Create a file that must not exist yet (never overwrites), with the given permissions."""
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+    except FileExistsError:
+        raise PkiError(f"{path} already exists. Refusing to overwrite it.") from None
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(data)
+
+
+def write_private_key(path: Path, key: ec.EllipticCurvePrivateKey, passphrase: str) -> None:
+    check_passphrase(passphrase)
+    pem = key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.BestAvailableEncryption(passphrase.encode()),
+    )
+    _write_new(path, pem, 0o600)
+
+
+def write_certificate(path: Path, cert: x509.Certificate) -> None:
+    _write_new(path, cert.public_bytes(serialization.Encoding.PEM), 0o644)
+
+
+def write_chain(path: Path, *certs: x509.Certificate) -> None:
+    """A public bundle: the given certificates, in order (issuing CA first, root last)."""
+    pem = b"".join(c.public_bytes(serialization.Encoding.PEM) for c in certs)
+    _write_new(path, pem, 0o644)
+
+
+def load_private_key(path: Path, passphrase: str) -> ec.EllipticCurvePrivateKey:
+    try:
+        key = serialization.load_pem_private_key(path.read_bytes(), passphrase.encode())
+    except (ValueError, TypeError):
+        raise PkiError(f"could not open {path}: wrong passphrase, or not a private key") from None
+    if not isinstance(key, ec.EllipticCurvePrivateKey):
+        raise PkiError(f"{path} is not an elliptic-curve key")
+    return key
+
+
+def load_certificate(path: Path) -> x509.Certificate:
+    try:
+        return x509.load_pem_x509_certificate(path.read_bytes())
+    except ValueError:
+        raise PkiError(f"{path} is not a PEM certificate") from None
+
+
+# ── checking a chain ─────────────────────────────────────────────────────────
+@dataclass
+class ChainReport:
+    problems: list[str]
+    warnings: list[str]
+
+    @property
+    def ok(self) -> bool:
+        return not self.problems
+
+
+def check_chain(
+    root: x509.Certificate,
+    issuing: x509.Certificate,
+    *,
+    now: dt.datetime | None = None,
+    warn_days: int = 365,
+) -> ChainReport:
+    """Everything that must hold for `issuing` to be a valid CA under `root`."""
+    now = now or dt.datetime.now(dt.UTC)
+    problems: list[str] = []
+    warnings: list[str] = []
+
+    try:
+        issuing.verify_directly_issued_by(root)
+    except Exception:
+        problems.append("the issuing CA was not signed by this root")
+
+    if environment_of(root) != environment_of(issuing):
+        problems.append(
+            f"environment mismatch: root is {environment_of(root)!r}, "
+            f"issuing CA is {environment_of(issuing)!r}"
+        )
+
+    for label, cert in (("root", root), ("issuing CA", issuing)):
+        if now < cert.not_valid_before_utc:
+            problems.append(
+                f"{label} is not valid yet (starts {cert.not_valid_before_utc:%Y-%m-%d})"
+            )
+        elif now > cert.not_valid_after_utc:
+            problems.append(f"{label} has EXPIRED ({cert.not_valid_after_utc:%Y-%m-%d})")
+        elif (cert.not_valid_after_utc - now).days < warn_days:
+            warnings.append(
+                f"{label} expires in {(cert.not_valid_after_utc - now).days} days "
+                f"({cert.not_valid_after_utc:%Y-%m-%d}): plan its replacement"
+            )
+        try:
+            constraints = cert.extensions.get_extension_for_class(x509.BasicConstraints).value
+        except x509.ExtensionNotFound:
+            problems.append(f"{label} has no basic constraints")
+            continue
+        if not constraints.ca:
+            problems.append(f"{label} is not a CA")
+
+    if issuing.not_valid_after_utc > root.not_valid_after_utc:
+        problems.append("the issuing CA outlives its root")
+    return ChainReport(problems, warnings)

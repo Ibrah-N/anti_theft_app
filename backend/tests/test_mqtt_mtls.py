@@ -155,12 +155,17 @@ def _make_passwd(directory: Path, filename: str, user: str, password: str) -> No
     if HAS_LOCAL and not USE_DOCKER:
         command = ["mosquitto_passwd", "-b", "-c", str(path), user, password]
     else:
+        # --user: the file must belong to the person running the tests (not to root inside the
+        # container), otherwise they could not change its permissions afterwards.
         command = [
-            "docker", "run", "--rm", "-v", f"{directory}:/work", IMAGE,
+            "docker", "run", "--rm", "--user", f"{os.getuid()}:{os.getgid()}",
+            "-v", f"{directory}:/work", IMAGE,
             "mosquitto_passwd", "-b", "-c", f"/work/{filename}", user, password,
         ]  # fmt: skip
-    subprocess.run(command, check=True, capture_output=True, timeout=60)
-    path.chmod(0o644)
+    result = subprocess.run(command, capture_output=True, text=True, timeout=60)
+    if result.returncode != 0:
+        raise RuntimeError(f"could not create {filename}: {result.stderr.strip()}")
+    path.chmod(0o644)  # the broker may run as another user and must be able to read it
 
 
 class Broker:

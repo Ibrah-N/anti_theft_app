@@ -177,6 +177,11 @@ systemctl is-active nginx
 
 ## 9. Staging Mosquitto broker
 
+> **Since step 1.5** the broker config has three doors and needs more files than the commands below
+> create (`passwd-backend`, `acl-backend`, `acl-devices`, `operating-trust.pem`) and the backend uses its
+> own login `vigilx_backend`. The commands in this section build the broker as it was **before** 1.5.
+> To set up or update the broker today, follow `docs/BROKER.md` section 5.
+
 ```bash
 set -a; . /root/vigilx-staging-secrets.env; set +a
 S=/opt/vigilx-staging/repo/deploy/staging

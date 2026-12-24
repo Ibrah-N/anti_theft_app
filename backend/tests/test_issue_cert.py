@@ -53,13 +53,13 @@ class FakePrompts:
 
 # ── building blocks ──────────────────────────────────────────────────────────
 def make_ca_dir(path: Path, env: str = "staging", *, root_days=None, ca_days=None) -> Path:
-    """A folder holding the root and both issuing CAs, as step 1.2 would leave it."""
+    """A folder holding both roots and both issuing CAs, as step 1.2 would leave it."""
     path.mkdir(parents=True, exist_ok=True)
-    root_key = pki.new_private_key()
-    root = pki.create_root(env, root_key, days=root_days)
-    pki.write_private_key(path / "root-ca.key", root_key, PHRASE)
-    pki.write_certificate(path / "root-ca.crt", root)
     for purpose in (pki.Purpose.ENROLLMENT, pki.Purpose.OPERATING):
+        root_key = pki.new_private_key()
+        root = pki.create_root(env, root_key, purpose, days=root_days)
+        pki.write_private_key(path / f"root-{purpose.value}-ca.key", root_key, PHRASE)
+        pki.write_certificate(path / f"root-{purpose.value}-ca.crt", root)
         key = pki.new_private_key()
         cert = pki.create_issuing(env, purpose, key, root, root_key, days=ca_days)
         pki.write_private_key(path / f"{purpose.value}-ca-g1.key", key, PHRASE)
@@ -280,7 +280,7 @@ def test_openssl_accepts_the_chain_for_client_use(tmp_path, staging_cas, kind):
     result = subprocess.run(
         [
             "openssl", "verify", "-purpose", "sslclient",
-            "-CAfile", str(staging_cas / "root-ca.crt"),
+            "-CAfile", str(staging_cas / f"root-{ca}-ca.crt"),
             "-untrusted", str(staging_cas / f"{ca}-ca-g1.crt"),
             str(leaf),
         ],
@@ -302,7 +302,7 @@ def test_openssl_refuses_the_certificate_as_a_server_certificate(tmp_path, stagi
     result = subprocess.run(
         [
             "openssl", "verify", "-purpose", "sslserver",
-            "-CAfile", str(staging_cas / "root-ca.crt"),
+            "-CAfile", str(staging_cas / "root-operating-ca.crt"),
             "-untrusted", str(staging_cas / "operating-ca-g1.crt"),
             str(leaf),
         ],
@@ -448,7 +448,11 @@ def test_an_expired_ca_chain_is_refused(server, tmp_path, capsys):
     old = tmp_path / "old-cas"
     root_key = pki.new_private_key()
     root = pki.create_root(
-        "staging", root_key, now=dt.datetime.now(dt.UTC) - dt.timedelta(days=40), days=30
+        "staging",
+        root_key,
+        pki.Purpose.OPERATING,
+        now=dt.datetime.now(dt.UTC) - dt.timedelta(days=40),
+        days=30,
     )
     key = pki.new_private_key()
     ca = pki.create_issuing(
@@ -456,7 +460,7 @@ def test_an_expired_ca_chain_is_refused(server, tmp_path, capsys):
         now=dt.datetime.now(dt.UTC) - dt.timedelta(days=40), days=20,
     )  # fmt: skip
     old.mkdir()
-    pki.write_certificate(old / "root-ca.crt", root)
+    pki.write_certificate(old / "root-operating-ca.crt", root)
     pki.write_certificate(old / "operating-ca-g1.crt", ca)
     pki.write_private_key(old / "operating-ca-g1.key", key, PHRASE)
     server.register_board()

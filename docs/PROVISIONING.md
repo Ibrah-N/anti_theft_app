@@ -5,7 +5,7 @@
 ## What it does, in order
 
 1. Checks the CSR. It accepts only ECDSA P-256, signed with SHA-256, with exactly one name field `CN=<serial>` in the right format for the environment, and no extensions. It copies **only the public key and the serial** into the certificate.
-2. Opens the CA files and checks them: right environment, the right kind of CA (birth uses the Enrollment CA, operating uses the Operating CA), valid chain, not expired.
+2. Opens the CA files and checks them: right environment, the right kind of CA (birth uses the Enrollment CA under the enrollment root, operating uses the Operating CA under the operating root), valid chain, not expired.
 3. Asks the server: is it the same environment as the CA, is this a factory login, does the board exist, is it still `manufactured`, does it lack a live certificate of this kind.
 4. Only then asks for the CA passphrase, signs **in memory**, writes `<serial>-<purpose>.pem.pending`.
 5. Registers the fingerprint. If that succeeds the file is renamed to `<serial>-<purpose>.pem`. If it fails the pending file is deleted: **a signed certificate the server does not know about never survives**.
@@ -64,7 +64,7 @@ Verify with openssl:
 
 ```bash
 cd ~/vigilx-pki/staging
-openssl verify -purpose sslclient -CAfile root-ca.crt -untrusted operating-ca-g1.crt issued/STG-900002-operating.pem
+openssl verify -purpose sslclient -CAfile root-operating-ca.crt -untrusted operating-ca-g1.crt issued/STG-900002-operating.pem
 ```
 Check: `OK`.
 

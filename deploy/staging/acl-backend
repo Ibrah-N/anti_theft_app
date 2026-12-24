@@ -1,0 +1,3 @@
+# The backend may read what devices send and send them commands: every sg/ topic.
+user vigilx_backend
+topic readwrite sg/#

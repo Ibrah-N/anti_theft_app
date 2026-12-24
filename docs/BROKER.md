@@ -1,0 +1,111 @@
+# The MQTT broker and device certificates (step 1.5)
+
+How the Mosquitto broker lets boards in with a certificate instead of a shared password. Picture
+version: `docs/DEVICE-IDENTITY-EXPLAINED.md`. How certificates are made: `docs/PKI.md` and
+`docs/PROVISIONING.md`.
+
+## 1. What changed, in plain words
+
+The broker now has **three doors**. Each door has its own rules (`per_listener_settings true`).
+
+| Door | Port (staging / production) | Who uses it | How they prove themselves |
+|---|---|---|---|
+| 1. Backend | 1884 / 1883, this machine only | the vigilX backend | its own username and password (`vigilx_backend`), allowed every `sg/` topic |
+| 2. **Legacy** devices | 8884 / 8883 | prototype boards that exist today | the old shared password, exactly as before. Closed later, once every board has a certificate |
+| 3. **Certificate** devices | 8894 / 8893 | boards with an operating certificate | their certificate. No password |
+
+```mermaid
+flowchart LR
+    BOARD["Board with certificate"] -- "8894 / 8893 (encrypted, certificate)" --> D3["Door 3"]
+    OLD["Prototype board (shared password)"] -- "8884 / 8883 (encrypted, password)" --> D2["Door 2 (legacy)"]
+    BACK["vigilX backend"] -- "1884 / 1883 (this machine only)" --> D1["Door 1"]
+    D1 --> B(("Mosquitto"))
+    D2 --> B
+    D3 --> B
+```
+
+On door 3:
+* The broker trusts **only the operating tree** (`operating-trust.pem`). A **birth** certificate leads to the enrollment root, which the broker does not know, so it is refused. A certificate from another CA, another environment, or an expired one is refused too.
+* The device's **name from its certificate** (for example `STG-000123`) becomes its MQTT username.
+* The ACL `pattern readwrite sg/%u/#` lets `STG-000123` use `sg/STG-000123/...` and nothing else. It cannot read or command another board.
+
+The backend now has **its own** login. Before, the backend and every device shared one password, so
+any device could have impersonated the backend. The backend's password is on a door devices never see.
+
+## 2. Files
+
+In the repository:
+
+| File | What |
+|---|---|
+| `deploy/staging/mosquitto-staging.conf` | the staging broker config (three doors) |
+| `deploy/staging/acl-backend`, `acl-devices` | who may use which topics |
+| `deploy/production/mosquitto-vigilx.conf` + ACL files | the **template** for production. Not applied yet |
+| `backend/tests/test_mqtt_mtls.py` | starts a real Mosquitto with these exact files and tries to break in |
+
+On the staging server (`/etc/mosquitto-staging/`):
+
+| File | Secret? | What |
+|---|---|---|
+| `mosquitto.conf` | no | copy of the repo file |
+| `passwd-backend` | **yes** | the backend's password (hashed) |
+| `passwd` | **yes** | the old shared device password (hashed), unchanged |
+| `acl-backend`, `acl-devices` | no | copies of the repo files |
+| `operating-trust.pem` | no | public: operating root + operating CA(s). Made on your Mac with `make_trust_bundle.py` |
+| `certs/*.pem` | privkey: **yes** | the Let's Encrypt server certificate, unchanged |
+
+The server never holds a CA private key.
+
+## 3. What this step does not do
+
+* **No revocation yet.** A certificate stays accepted until its expiry. Step 1.6 adds the revocation list (it needs its own design: the list must be signed by the operating CA key, and the server must not hold that key).
+* **No status check yet.** The broker accepts any valid operating certificate, including one for a board that was never sold. Step 1.7 makes the backend ignore devices that are not `active`.
+* The topic names must equal the certificate name. New boards use `sg/<serial>/...`. Existing prototypes keep their old names on the legacy door.
+
+## 4. The tests
+
+`./scripts/check.sh` (and CI) start a real Mosquitto 2.0.18 in Docker from the repo's own config and check:
+a valid operating certificate connects; birth, expired, stranger-CA, other-environment and no certificate are refused;
+a board cannot read or write another board's topics, or topics outside `sg/`;
+the backend and boards exchange messages; the shared password does not open the backend door and the
+backend password does not open the legacy door; the legacy door still works; and the config file itself
+has the required lines (every door refuses anonymous logins, nothing unencrypted faces the internet).
+
+If neither Docker nor a local `mosquitto` exists, these tests are skipped.
+
+## 5. Staging rollout
+
+Do this once on staging, in order. Nothing here touches production.
+
+1. **New staging CAs (your Mac).** The old single-root staging CAs are replaced by the two-tree layout (docs/PKI.md section 3). Move the old folder aside, do not delete it: `mv ~/vigilx-pki/staging ~/vigilx-pki/staging-old-single-root`. Create both roots and both issuing CAs, then `make_trust_bundle.py --env staging --tree operating`. Use a different passphrase for each of the four keys.
+2. **Open the port.** AWS security group: add TCP **8894** from anywhere (like 8884).
+3. **On the server**, as root, in this order, with a backup first:
+   1. copy the current files: `cp -a /etc/mosquitto-staging /root/mosquitto-staging.before-1.5` and `cp -a /etc/vigilx-staging/backend.env /root/backend.env.before-1.5`;
+   2. put `operating-trust.pem` (public) on the server, the two ACL files and the new `mosquitto.conf` from the repo into `/etc/mosquitto-staging/`;
+   3. create `passwd-backend` with a **new** password typed at a hidden prompt (never reuse another secret);
+   4. dry-run the new config on spare ports; it must start without errors;
+   5. set `MQTT_USERNAME=vigilx_backend` and the new `MQTT_PASSWORD` in `/etc/vigilx-staging/backend.env`;
+   6. restart `mosquitto-staging`, then `vigilx-staging` (staging's backend is offline for a few seconds in between).
+4. **Test** from your Mac with a test board's certificates: operating certificate connects and sees only its own topics; the birth certificate is refused; the smoke test passes (`deploy.sh` prints it).
+
+The exact commands, with a check after each, are given when you run this step.
+
+## 6. Production rollout (later, not part of this step)
+
+Use the six-step release in `docs/WORKFLOW.md` section 4 plus the broker change:
+backup of `/etc/mosquitto/` and `backend.env`; build the production trust file from the **production** operating tree (created at the key ceremony, plan 5.5); apply `deploy/production/mosquitto-vigilx.conf`; open TCP 8893.
+Because customers' prototype boards use the legacy door, switch the backend's login in two stages so nothing drops:
+first keep the old user valid on door 1 next to `vigilx_backend`, move the backend over and verify, then remove the old user from door 1.
+
+## 7. Rolling back
+
+Restore the copies from the backup (`mosquitto.conf`, the password file, `backend.env`) and restart `mosquitto-staging` and then `vigilx-staging`. The legacy door never changed, so prototype boards are not affected either way.
+
+## 8. Troubleshooting
+
+| Symptom | Likely cause |
+|---|---|
+| Broker will not start after the change | `per_listener_settings true` must be the first setting; every door must repeat its own `allow_anonymous`, `password_file`, certificates. Read `journalctl -u mosquitto-staging -n 30`. |
+| Backend cannot connect (`Not authorised`) | `MQTT_USERNAME`/`MQTT_PASSWORD` in `backend.env` do not match `passwd-backend`; restart `vigilx-staging` after changing them. |
+| A board is refused with a certificate | Wrong CA tree (birth certificate), expired, wrong environment, or the board's clock is wrong. The broker log shows `certificate verify failed`. |
+| A board connects but receives nothing | Its topics do not start with `sg/<its certificate name>/`. The broker logs `Denied PUBLISH` / `Denied SUBSCRIBE`. A denied QoS 1 publish still gets an acknowledgement, so test with a second listening client. |

@@ -1,16 +1,19 @@
 """vigilX private CA: the shared building blocks.
 
-Three levels per environment (staging and production never share anything):
+Two separate trees per environment (staging and production never share anything):
 
-    Root CA  (20 years, kept OFFLINE, signs only the two CAs below)
-     ├── Enrollment CA (10 years): signs "birth" certificates. A birth certificate can ONLY talk to
-     │                              the enrollment endpoint, to obtain an operating certificate.
-     └── Operating CA  (5 years):  signs "operating" certificates, the ones the MQTT broker and the
-                                   device API accept. Short-lived (1 year) and renewable.
+    Operating Root CA  (20 years, OFFLINE)        Enrollment Root CA  (20 years, OFFLINE)
+     └── Operating CA  (5 years)                    └── Enrollment CA  (10 years)
+          signs "operating" certificates (1 year):        signs "birth" certificates (5 years):
+          what the MQTT broker and device API accept.     they can ONLY reach the enrollment endpoint.
 
-Why two issuing CAs: a revoked or expired operating certificate must not brick a device in a
-customer's car. The device falls back to its birth certificate and asks for a new operating
-certificate. See docs/PKI.md for the whole lifecycle.
+Why two trees and not one root: a broker can only trust a whole chain from a root down. With one
+shared root it would also accept birth certificates, so a device whose operating certificate was
+revoked could keep connecting with its birth certificate. With two roots, the broker knows only the
+operating tree and the enrollment endpoint knows only the enrollment tree: neither can be fooled
+by the other's certificates. A revoked or expired operating certificate still must not brick a
+device: it uses its birth certificate at the enrollment endpoint to get a new one.
+See docs/PKI.md for the whole lifecycle.
 
 Rules this module enforces for every certificate it creates:
   * ECDSA P-256 with SHA-256 (the only curve the secure chips in the plan support).
@@ -60,10 +63,21 @@ class PkiError(Exception):
 
 
 # ── names ────────────────────────────────────────────────────────────────────
-def ca_name(env: str, purpose: Purpose, generation: int = 1) -> x509.Name:
+def _check_tree(tree: Purpose) -> None:
+    if tree not in (Purpose.OPERATING, Purpose.ENROLLMENT):
+        raise PkiError("a root belongs to the 'operating' or the 'enrollment' tree")
+
+
+def ca_name(
+    env: str, purpose: Purpose, generation: int = 1, *, tree: Purpose | None = None
+) -> x509.Name:
+    """The subject of a CA. A root needs `tree`: which of the two trees it starts."""
     _check_env(env)
     if purpose is Purpose.ROOT:
-        common_name = f"{ORGANIZATION} Root CA - {env}"
+        if tree is None:
+            raise PkiError("a root needs a tree (operating or enrollment)")
+        _check_tree(tree)
+        common_name = f"{ORGANIZATION} {tree.value.capitalize()} Root CA - {env}"
     else:
         common_name = f"{ORGANIZATION} {purpose.value.capitalize()} CA G{generation} - {env}"
     return x509.Name(
@@ -73,6 +87,16 @@ def ca_name(env: str, purpose: Purpose, generation: int = 1) -> x509.Name:
             x509.NameAttribute(NameOID.COMMON_NAME, common_name),
         ]
     )
+
+
+def root_tree_of(cert: x509.Certificate) -> Purpose | None:
+    """Which tree a ROOT certificate starts, read from its common name (see ca_name)."""
+    values = cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
+    name = str(values[0].value) if values else ""
+    for tree in (Purpose.ENROLLMENT, Purpose.OPERATING):
+        if name.startswith(f"{ORGANIZATION} {tree.value.capitalize()} Root CA - "):
+            return tree
+    return None
 
 
 def environment_of(cert: x509.Certificate) -> str | None:
@@ -106,13 +130,14 @@ def _validity(days: int, not_after_limit: dt.datetime | None, now: dt.datetime):
 def create_root(
     env: str,
     key: ec.EllipticCurvePrivateKey,
+    tree: Purpose,
     *,
     now: dt.datetime | None = None,
     days: int | None = None,
 ) -> x509.Certificate:
-    """A self-signed root. path_length=1 so it can sign CAs, but those CAs cannot sign CAs."""
+    """A self-signed root for one tree. path_length=1: it signs one issuing CA, which cannot sign CAs."""
     now = now or dt.datetime.now(dt.UTC)
-    name = ca_name(env, Purpose.ROOT)
+    name = ca_name(env, Purpose.ROOT, tree=tree)
     not_before, not_after = _validity(days or VALIDITY_DAYS[Purpose.ROOT], None, now)
     return (
         x509.CertificateBuilder()
@@ -149,6 +174,12 @@ def create_issuing(
         raise PkiError(
             f"refusing to sign: the issuer belongs to environment {environment_of(issuer_cert)!r}, "
             f"not {env!r}. Staging and production must never be mixed."
+        )
+    if root_tree_of(issuer_cert) is not purpose:
+        raise PkiError(
+            f"an {purpose.value} CA must be signed by the {purpose.value} root, not by "
+            f"{root_tree_of(issuer_cert).value + ' root' if root_tree_of(issuer_cert) else 'this certificate'}. "
+            "The two trees must stay separate."
         )
     if issuer_cert.public_key() != issuer_key.public_key():
         raise PkiError("the issuer key does not match the issuer certificate")
@@ -437,6 +468,13 @@ def check_chain(
         issuing.verify_directly_issued_by(root)
     except Exception:
         problems.append("the issuing CA was not signed by this root")
+
+    issuing_purpose = ca_purpose_of(issuing)
+    if issuing_purpose is None or root_tree_of(root) is not issuing_purpose:
+        problems.append(
+            "tree mismatch: an issuing CA must sit under the root of its own tree "
+            "(operating under the operating root, enrollment under the enrollment root)"
+        )
 
     if environment_of(root) != environment_of(issuing):
         problems.append(

@@ -46,15 +46,19 @@ class FakePrompts:
 def staging():
     """A root and both issuing CAs for staging (made once: key generation is the slow part)."""
     root_key = pki.new_private_key()
-    root = pki.create_root("staging", root_key)
+    root = pki.create_root("staging", root_key, pki.Purpose.OPERATING)
+    enrollment_root_key = pki.new_private_key()
+    enrollment_root = pki.create_root("staging", enrollment_root_key, pki.Purpose.ENROLLMENT)
     enrollment_key, operating_key = pki.new_private_key(), pki.new_private_key()
     enrollment = pki.create_issuing(
-        "staging", pki.Purpose.ENROLLMENT, enrollment_key, root, root_key
+        "staging", pki.Purpose.ENROLLMENT, enrollment_key, enrollment_root, enrollment_root_key
     )
     operating = pki.create_issuing("staging", pki.Purpose.OPERATING, operating_key, root, root_key)
     return {
         "root": root,
         "root_key": root_key,
+        "enrollment_root": enrollment_root,
+        "enrollment_root_key": enrollment_root_key,
         "enrollment": enrollment,
         "enrollment_key": enrollment_key,
         "operating": operating,
@@ -65,7 +69,14 @@ def staging():
 @pytest.fixture(scope="module")
 def production_root():
     key = pki.new_private_key()
-    return pki.create_root("production", key), key
+    return pki.create_root("production", key, pki.Purpose.OPERATING), key
+
+
+def _root(out, tree: str) -> int:
+    """Run the root command for one tree (the passphrase is typed twice)."""
+    return cli.create_root_main(
+        ["--env", "staging", "--tree", tree, "--out", str(out)], FakePrompts([PHRASE, PHRASE])
+    )
 
 
 def _constraints(cert: x509.Certificate) -> x509.BasicConstraints:
@@ -116,7 +127,7 @@ def test_issuing_cas_cannot_create_further_cas(staging, which):
     assert _constraints(cert).path_length == 0
 
 
-@pytest.mark.parametrize("which", ["root", "enrollment", "operating"])
+@pytest.mark.parametrize("which", ["root", "enrollment_root", "enrollment", "operating"])
 def test_every_ca_uses_p256_and_sha256(staging, which):
     cert = staging[which]
     public_key = cert.public_key()
@@ -125,7 +136,10 @@ def test_every_ca_uses_p256_and_sha256(staging, which):
     assert isinstance(cert.signature_hash_algorithm, hashes.SHA256)
 
 
-@pytest.mark.parametrize(("which", "years"), [("root", 20), ("enrollment", 10), ("operating", 5)])
+@pytest.mark.parametrize(
+    ("which", "years"),
+    [("root", 20), ("enrollment_root", 20), ("enrollment", 10), ("operating", 5)],
+)
 def test_lifetimes_match_the_plan(staging, which, years):
     cert = staging[which]
     lifetime = cert.not_valid_after_utc - cert.not_valid_before_utc
@@ -136,20 +150,21 @@ def test_issuing_cas_are_named_for_their_purpose_and_environment(staging):
     names = {
         k: staging[k].subject.get_attributes_for_oid(NameOID.COMMON_NAME)[0].value
         for k in staging
-        if k in ("root", "enrollment", "operating")
+        if k in ("root", "enrollment_root", "enrollment", "operating")
     }
-    assert names["root"] == "AGIES Root CA - staging"
+    assert names["root"] == "AGIES Operating Root CA - staging"
+    assert names["enrollment_root"] == "AGIES Enrollment Root CA - staging"
     assert names["enrollment"] == "AGIES Enrollment CA G1 - staging"
     assert names["operating"] == "AGIES Operating CA G1 - staging"
     assert all(pki.environment_of(staging[k]) == "staging" for k in names)
 
 
 def test_issuing_cas_are_signed_by_the_root_and_point_back_to_it(staging):
-    for which in ("enrollment", "operating"):
+    for which, root in (("enrollment", "enrollment_root"), ("operating", "root")):
         cert = staging[which]
-        cert.verify_directly_issued_by(staging["root"])
+        cert.verify_directly_issued_by(staging[root])
         aki = cert.extensions.get_extension_for_class(x509.AuthorityKeyIdentifier).value
-        ski = staging["root"].extensions.get_extension_for_class(x509.SubjectKeyIdentifier).value
+        ski = staging[root].extensions.get_extension_for_class(x509.SubjectKeyIdentifier).value
         assert aki.key_identifier == ski.digest
 
 
@@ -157,8 +172,8 @@ def test_two_runs_produce_different_keys_and_serials():
     first, second = pki.new_private_key(), pki.new_private_key()
     assert first.private_numbers() != second.private_numbers()
     assert (
-        pki.create_root("staging", first).serial_number
-        != pki.create_root("staging", second).serial_number
+        pki.create_root("staging", first, pki.Purpose.OPERATING).serial_number
+        != pki.create_root("staging", second, pki.Purpose.OPERATING).serial_number
     )
 
 
@@ -183,7 +198,7 @@ def test_a_staging_ca_does_not_validate_under_a_production_root(staging, product
 
 def test_a_certificate_cannot_outlive_its_issuer(staging):
     short_root_key = pki.new_private_key()
-    short_root = pki.create_root("staging", short_root_key, days=100)
+    short_root = pki.create_root("staging", short_root_key, pki.Purpose.OPERATING, days=100)
     with pytest.raises(pki.PkiError, match="outlive its issuer"):
         pki.create_issuing(
             "staging", pki.Purpose.OPERATING, pki.new_private_key(), short_root, short_root_key
@@ -210,7 +225,7 @@ def test_the_root_cannot_be_created_through_the_issuing_function(staging):
 
 def test_unknown_environment_is_refused():
     with pytest.raises(pki.PkiError, match="environment"):
-        pki.create_root("qa", pki.new_private_key())
+        pki.create_root("qa", pki.new_private_key(), pki.Purpose.OPERATING)
 
 
 # ── chain checking ───────────────────────────────────────────────────────────
@@ -223,7 +238,7 @@ def test_a_good_chain_passes(staging):
 def test_an_expired_ca_is_reported():
     root_key = pki.new_private_key()
     old = dt.datetime.now(dt.UTC) - dt.timedelta(days=4000)
-    root = pki.create_root("staging", root_key, now=old, days=3000)
+    root = pki.create_root("staging", root_key, pki.Purpose.OPERATING, now=old, days=3000)
     report = pki.check_chain(root, root)
     assert any("EXPIRED" in p for p in report.problems)
 
@@ -243,7 +258,7 @@ def test_a_chain_checked_before_it_starts_is_reported(staging):
 
 def test_an_issuing_ca_signed_by_a_different_root_is_reported(staging):
     other_key = pki.new_private_key()
-    other_root = pki.create_root("staging", other_key)
+    other_root = pki.create_root("staging", other_key, pki.Purpose.OPERATING)
     report = pki.check_chain(other_root, staging["operating"])
     assert any("not signed by this root" in p for p in report.problems)
 
@@ -270,7 +285,7 @@ def test_openssl_accepts_a_device_certificate_through_the_operating_ca(staging, 
 @needs_openssl
 def test_openssl_refuses_a_certificate_from_an_unrelated_ca(staging, tmp_path):
     rogue_key = pki.new_private_key()
-    rogue_root = pki.create_root("staging", rogue_key)
+    rogue_root = pki.create_root("staging", rogue_key, pki.Purpose.OPERATING)
     rogue_op_key = pki.new_private_key()
     rogue_op = pki.create_issuing(
         "staging", pki.Purpose.OPERATING, rogue_op_key, rogue_root, rogue_key
@@ -347,6 +362,7 @@ def test_path_length_limits_stop_rogue_sub_cas(tmp_path, root_limit, issuing_lim
 
 def test_our_own_ca_certificates_use_those_limits(staging):
     assert _constraints(staging["root"]).path_length == 1
+    assert _constraints(staging["enrollment_root"]).path_length == 1
     assert _constraints(staging["operating"]).path_length == 0
     assert _constraints(staging["enrollment"]).path_length == 0
 
@@ -394,12 +410,10 @@ def test_the_output_folder_is_private(tmp_path):
 # ── the commands, driven the way you will use them ───────────────────────────
 def test_full_staging_setup_with_the_commands(tmp_path, capsys):
     out = str(tmp_path / "staging")
-    assert (
-        cli.create_root_main(["--env", "staging", "--out", out], FakePrompts([PHRASE, PHRASE])) == 0
-    )
-    for purpose in ("enrollment", "operating"):
+    for tree in ("operating", "enrollment"):
+        assert _root(out, tree) == 0
         code = cli.create_issuing_main(
-            ["--env", "staging", "--purpose", purpose, "--out", out],
+            ["--env", "staging", "--purpose", tree, "--out", out],
             FakePrompts([PHRASE, OTHER_PHRASE, OTHER_PHRASE]),
         )
         assert code == 0
@@ -412,14 +426,16 @@ def test_full_staging_setup_with_the_commands(tmp_path, capsys):
         "operating-ca-g1-chain.pem",
         "operating-ca-g1.crt",
         "operating-ca-g1.key",
-        "root-ca.crt",
-        "root-ca.key",
+        "root-enrollment-ca.crt",
+        "root-enrollment-ca.key",
+        "root-operating-ca.crt",
+        "root-operating-ca.key",
     ]
     for key_file in Path(out).glob("*.key"):
         assert stat.S_IMODE(key_file.stat().st_mode) == 0o600
 
     code = cli.verify_main(
-        ["--root", f"{out}/root-ca.crt", "--issuing", f"{out}/operating-ca-g1.crt"]
+        ["--root", f"{out}/root-operating-ca.crt", "--issuing", f"{out}/operating-ca-g1.crt"]
     )
     assert code == 0
     printed = capsys.readouterr().out
@@ -431,7 +447,7 @@ def test_full_staging_setup_with_the_commands(tmp_path, capsys):
 
 def test_second_generation_can_be_added_next_to_the_first(tmp_path):
     out = str(tmp_path / "staging")
-    cli.create_root_main(["--env", "staging", "--out", out], FakePrompts([PHRASE, PHRASE]))
+    _root(out, "operating")
     args = ["--env", "staging", "--purpose", "operating", "--out", out]
     assert cli.create_issuing_main(args, FakePrompts([PHRASE, PHRASE, PHRASE])) == 0
     assert (
@@ -445,21 +461,19 @@ def test_second_generation_can_be_added_next_to_the_first(tmp_path):
 
 def test_the_root_command_refuses_to_run_twice(tmp_path, capsys):
     out = str(tmp_path / "staging")
-    assert (
-        cli.create_root_main(["--env", "staging", "--out", out], FakePrompts([PHRASE, PHRASE])) == 0
-    )
-    key_before = (Path(out) / "root-ca.key").read_bytes()
-    assert (
-        cli.create_root_main(["--env", "staging", "--out", out], FakePrompts([PHRASE, PHRASE])) == 1
-    )
+    assert _root(out, "operating") == 0
+    key_before = (Path(out) / "root-operating-ca.key").read_bytes()
+    assert _root(out, "operating") == 1
     assert "Refusing to overwrite" in capsys.readouterr().err
-    assert (Path(out) / "root-ca.key").read_bytes() == key_before
+    assert (Path(out) / "root-operating-ca.key").read_bytes() == key_before
+    assert _root(out, "enrollment") == 0  # the other tree is independent
 
 
 def test_mistyped_passphrase_creates_nothing(tmp_path, capsys):
     out = tmp_path / "staging"
     code = cli.create_root_main(
-        ["--env", "staging", "--out", str(out)], FakePrompts([PHRASE, OTHER_PHRASE])
+        ["--env", "staging", "--tree", "operating", "--out", str(out)],
+        FakePrompts([PHRASE, OTHER_PHRASE]),
     )
     assert code == 1
     assert "differ" in capsys.readouterr().err
@@ -468,7 +482,7 @@ def test_mistyped_passphrase_creates_nothing(tmp_path, capsys):
 
 def test_wrong_root_passphrase_creates_nothing(tmp_path, capsys):
     out = tmp_path / "staging"
-    cli.create_root_main(["--env", "staging", "--out", str(out)], FakePrompts([PHRASE, PHRASE]))
+    _root(str(out), "operating")
     before = sorted(p.name for p in out.iterdir())
     code = cli.create_issuing_main(
         ["--env", "staging", "--purpose", "operating", "--out", str(out)],
@@ -491,7 +505,8 @@ def test_issuing_without_a_root_fails_cleanly(tmp_path, capsys):
 def test_production_needs_the_word_production(tmp_path, capsys):
     out = tmp_path / "production"
     code = cli.create_root_main(
-        ["--env", "production", "--out", str(out)], FakePrompts([PHRASE, PHRASE], texts=["yes"])
+        ["--env", "production", "--tree", "operating", "--out", str(out)],
+        FakePrompts([PHRASE, PHRASE], texts=["yes"]),
     )
     assert code == 1
     assert "nothing was created" in capsys.readouterr().err
@@ -501,11 +516,11 @@ def test_production_needs_the_word_production(tmp_path, capsys):
 def test_production_works_after_the_typed_confirmation(tmp_path):
     out = tmp_path / "production"
     code = cli.create_root_main(
-        ["--env", "production", "--out", str(out)],
+        ["--env", "production", "--tree", "operating", "--out", str(out)],
         FakePrompts([PHRASE, PHRASE], texts=[cli.CONFIRM_WORD]),
     )
     assert code == 0
-    root = pki.load_certificate(out / "root-ca.crt")
+    root = pki.load_certificate(out / "root-operating-ca.crt")
     assert pki.environment_of(root) == "production"
 
 
@@ -522,3 +537,154 @@ def test_verify_command_reports_a_missing_file(tmp_path, capsys):
     )
     assert code == 1
     assert "ERROR" in capsys.readouterr().err
+
+
+# ── two separate trees (step 1.5) ────────────────────────────────────────────
+def test_an_enrollment_ca_cannot_sit_under_the_operating_root(staging):
+    with pytest.raises(pki.PkiError, match="trees must stay separate"):
+        pki.create_issuing(
+            "staging",
+            pki.Purpose.ENROLLMENT,
+            pki.new_private_key(),
+            staging["root"],
+            staging["root_key"],
+        )
+
+
+def test_an_operating_ca_cannot_sit_under_the_enrollment_root(staging):
+    with pytest.raises(pki.PkiError, match="trees must stay separate"):
+        pki.create_issuing(
+            "staging",
+            pki.Purpose.OPERATING,
+            pki.new_private_key(),
+            staging["enrollment_root"],
+            staging["enrollment_root_key"],
+        )
+
+
+def test_the_chain_check_reports_a_crossed_tree(staging):
+    """Even a correctly signed CA is reported if its root is of the other tree."""
+    crossed = pki.check_chain(staging["enrollment_root"], staging["enrollment"])
+    assert crossed.ok
+    forged_issuer_key = staging["enrollment_root_key"]
+    # An operating-named CA signed by the enrollment root, built by hand to bypass create_issuing.
+    name = pki.ca_name("staging", pki.Purpose.OPERATING)
+    key = pki.new_private_key()
+    now = dt.datetime.now(dt.UTC)
+    forged = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(staging["enrollment_root"].subject)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - dt.timedelta(minutes=5))
+        .not_valid_after(now + dt.timedelta(days=100))
+        .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+        .sign(forged_issuer_key, hashes.SHA256())
+    )
+    report = pki.check_chain(staging["enrollment_root"], forged)
+    assert not report.ok
+    assert any("tree mismatch" in p for p in report.problems)
+
+
+def test_a_root_needs_a_tree():
+    with pytest.raises(pki.PkiError, match="tree"):
+        pki.ca_name("staging", pki.Purpose.ROOT)
+    with pytest.raises(pki.PkiError, match="tree"):
+        pki.create_root("staging", pki.new_private_key(), pki.Purpose.ROOT)
+
+
+def test_the_two_roots_have_different_names_and_keys(staging):
+    assert staging["root"].subject != staging["enrollment_root"].subject
+    assert pki.root_tree_of(staging["root"]) is pki.Purpose.OPERATING
+    assert pki.root_tree_of(staging["enrollment_root"]) is pki.Purpose.ENROLLMENT
+    assert pki.root_tree_of(staging["operating"]) is None
+
+
+@needs_openssl
+def test_openssl_refuses_a_birth_chain_under_the_operating_root(staging, tmp_path):
+    """The reason for two trees: a broker that trusts only the operating tree refuses birth certificates."""
+    leaf = _leaf("STG-000001", staging["enrollment"], staging["enrollment_key"])
+    assert not _openssl_verify(
+        staging["root"], untrusted=staging["enrollment"], leaf=leaf, tmp_path=tmp_path
+    )
+    assert _openssl_verify(
+        staging["enrollment_root"], untrusted=staging["enrollment"], leaf=leaf, tmp_path=tmp_path
+    )  # positive control: the same chain is fine under its own root
+
+
+def _full_setup(out) -> None:
+    for tree in ("operating", "enrollment"):
+        assert _root(out, tree) == 0
+        assert (
+            cli.create_issuing_main(
+                ["--env", "staging", "--purpose", tree, "--out", str(out)],
+                FakePrompts([PHRASE, PHRASE, PHRASE]),
+            )
+            == 0
+        )
+
+
+def test_trust_bundle_for_the_operating_tree(tmp_path, capsys):
+    out = tmp_path / "staging"
+    _full_setup(out)
+    assert (
+        cli.trust_bundle_main(["--env", "staging", "--tree", "operating", "--out", str(out)]) == 0
+    )
+
+    certs = x509.load_pem_x509_certificates((out / "operating-trust.pem").read_bytes())
+    assert [pki.root_tree_of(c) or pki.ca_purpose_of(c) for c in certs] == [
+        pki.Purpose.OPERATING,  # the operating root
+        pki.Purpose.OPERATING,  # the operating CA
+    ]
+    # Nothing of the enrollment tree and nothing secret.
+    assert b"PRIVATE KEY" not in (out / "operating-trust.pem").read_bytes()
+    assert all("Enrollment" not in c.subject.rfc4514_string() for c in certs)
+    assert PHRASE not in capsys.readouterr().out
+
+
+def test_trust_bundle_includes_every_ca_generation(tmp_path):
+    out = tmp_path / "staging"
+    _full_setup(out)
+    args = ["--env", "staging", "--purpose", "operating", "--generation", "2", "--out", str(out)]
+    assert cli.create_issuing_main(args, FakePrompts([PHRASE, PHRASE, PHRASE])) == 0
+    assert (
+        cli.trust_bundle_main(["--env", "staging", "--tree", "operating", "--out", str(out)]) == 0
+    )
+    assert len(x509.load_pem_x509_certificates((out / "operating-trust.pem").read_bytes())) == 3
+
+
+def test_trust_bundle_refuses_to_overwrite(tmp_path, capsys):
+    out = tmp_path / "staging"
+    _full_setup(out)
+    args = ["--env", "staging", "--tree", "operating", "--out", str(out)]
+    assert cli.trust_bundle_main(args) == 0
+    assert cli.trust_bundle_main(args) == 1
+    assert "Refusing to overwrite" in capsys.readouterr().err
+
+
+def test_trust_bundle_refuses_a_ca_that_is_not_valid(tmp_path, capsys):
+    out = tmp_path / "staging"
+    _root(out, "operating")
+    other = tmp_path / "other"
+    _root(other, "operating")
+    cli.create_issuing_main(
+        ["--env", "staging", "--purpose", "operating", "--out", str(other)],
+        FakePrompts([PHRASE, PHRASE, PHRASE]),
+    )
+    # An operating CA signed by a DIFFERENT root, dropped next to this folder's root.
+    (out / "operating-ca-g1.crt").write_bytes((other / "operating-ca-g1.crt").read_bytes())
+    assert (
+        cli.trust_bundle_main(["--env", "staging", "--tree", "operating", "--out", str(out)]) == 1
+    )
+    assert "not signed by this root" in capsys.readouterr().err
+    assert not (out / "operating-trust.pem").exists()
+
+
+def test_trust_bundle_needs_an_issuing_ca(tmp_path, capsys):
+    out = tmp_path / "staging"
+    _root(out, "operating")
+    assert (
+        cli.trust_bundle_main(["--env", "staging", "--tree", "operating", "--out", str(out)]) == 1
+    )
+    assert "no operating-ca-g*.crt" in capsys.readouterr().err

@@ -1,0 +1,615 @@
+"""Step 1.5: the broker's certificate door, tested against a REAL Mosquitto.
+
+The broker is started from the repository's own deploy/staging/mosquitto-staging.conf (only the
+file locations and port numbers are swapped for temporary ones) with the repository's own ACL
+files, so what is tested is what is deployed. A throwaway PKI is generated with our own tools.
+
+The broker runs in Docker when Docker works, otherwise as a local `mosquitto` program; if
+neither is available these tests are skipped (CI has Docker).
+
+Reading guide for the negative tests: a refused device simply never gets a CONNACK. A device that
+is allowed to connect but not to use a topic is silently filtered by the ACL, so those tests use a
+second client that LISTENS, never the publisher's own acknowledgement (a denied QoS 1 publish still
+gets an acknowledgement).
+"""
+
+import datetime as dt
+import os
+import secrets
+import shutil
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import uuid
+from pathlib import Path
+
+import paho.mqtt.client as mqtt
+import pytest
+from cryptography import x509
+from cryptography.hazmat.primitives import serialization
+
+REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / "tools" / "pki"))
+import pki  # noqa: E402
+
+CONF = REPO / "deploy" / "staging" / "mosquitto-staging.conf"
+IMAGE = "eclipse-mosquitto:2.0.18"
+SERIAL_A, SERIAL_B = "STG-000001", "STG-000002"
+
+
+# ── is a broker available? ───────────────────────────────────────────────────
+def _docker_works() -> bool:
+    if shutil.which("docker") is None:
+        return False
+    try:
+        return subprocess.run(["docker", "info"], capture_output=True, timeout=20).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+USE_DOCKER = _docker_works()
+HAS_LOCAL = shutil.which("mosquitto") is not None and shutil.which("mosquitto_passwd") is not None
+pytestmark = pytest.mark.skipif(
+    not (USE_DOCKER or HAS_LOCAL), reason="needs Docker or a local mosquitto program"
+)
+
+
+# ── a throwaway PKI ──────────────────────────────────────────────────────────
+class TestPki:
+    """Roots, CAs and device certificates for one environment (built at a chosen moment)."""
+
+    __test__ = False
+
+    def __init__(self, env: str, *, created_days_ago: int = 0) -> None:
+        self.env = env
+        self.now = dt.datetime.now(dt.UTC) - dt.timedelta(days=created_days_ago)
+        self.cas = {}
+        for purpose in (pki.Purpose.OPERATING, pki.Purpose.ENROLLMENT):
+            root_key = pki.new_private_key()
+            root = pki.create_root(env, root_key, purpose, now=self.now)
+            key = pki.new_private_key()
+            cert = pki.create_issuing(env, purpose, key, root, root_key, now=self.now)
+            self.cas[purpose] = (root, cert, key)
+
+    def device_files(
+        self, directory: Path, serial: str, kind: str, *, now=None
+    ) -> tuple[Path, Path]:
+        """Write <serial>-<kind>.crt (certificate + its CA, like the real files) and .key."""
+        purpose = pki.SIGNED_BY[pki.CertKind(kind)]
+        _root, ca_cert, ca_key = self.cas[purpose]
+        key = pki.new_private_key()
+        request = pki.CheckedRequest(serial=serial, public_key=key.public_key())
+        cert = pki.sign_device_certificate(
+            self.env, pki.CertKind(kind), request, ca_cert, ca_key, now=now or self.now
+        )
+        cert_path, key_path = directory / f"{serial}-{kind}.crt", directory / f"{serial}-{kind}.key"
+        pem = serialization.Encoding.PEM
+        cert_path.write_bytes(cert.public_bytes(pem) + ca_cert.public_bytes(pem))
+        key_path.write_bytes(
+            key.private_bytes(pem, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
+        )
+        return cert_path, key_path
+
+    def operating_trust(self, path: Path) -> None:
+        root, ca_cert, _ = self.cas[pki.Purpose.OPERATING]
+        pki.write_chain(path, root, ca_cert)
+
+
+def _server_certificate(directory: Path) -> None:
+    """A self-signed server certificate for 'localhost' (stands in for Let's Encrypt)."""
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.x509.oid import NameOID
+
+    key = pki.new_private_key()
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "localhost")])
+    now = dt.datetime.now(dt.UTC)
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - dt.timedelta(days=1))
+        .not_valid_after(now + dt.timedelta(days=30))
+        .add_extension(x509.SubjectAlternativeName([x509.DNSName("localhost")]), critical=False)
+        .sign(key, hashes.SHA256())
+    )
+    pem = serialization.Encoding.PEM
+    for name_ in ("chain.pem", "fullchain.pem"):
+        (directory / name_).write_bytes(cert.public_bytes(pem))
+    (directory / "privkey.pem").write_bytes(
+        key.private_bytes(pem, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
+    )
+
+
+# ── the broker ───────────────────────────────────────────────────────────────
+def _free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def render_config(text: str, directory: str, ports: dict[int, int], *, docker: bool) -> str:
+    """The repository's config with this test's folder and free ports swapped in."""
+    lines = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith(("persistence", "#")) or not stripped:
+            continue
+        if stripped.startswith("listener "):
+            parts = stripped.split()
+            bind = "" if docker else " 127.0.0.1"  # in Docker the published port needs 0.0.0.0
+            line = f"listener {ports[int(parts[1])]}{bind}"
+        line = line.replace("/etc/mosquitto-staging/certs/", f"{directory}/")
+        line = line.replace("/etc/mosquitto-staging/", f"{directory}/")
+        lines.append(line)
+    return "\n".join(lines) + "\n"
+
+
+def _make_passwd(directory: Path, filename: str, user: str, password: str) -> None:
+    path = directory / filename
+    if HAS_LOCAL and not USE_DOCKER:
+        command = ["mosquitto_passwd", "-b", "-c", str(path), user, password]
+    else:
+        command = [
+            "docker", "run", "--rm", "-v", f"{directory}:/work", IMAGE,
+            "mosquitto_passwd", "-b", "-c", f"/work/{filename}", user, password,
+        ]  # fmt: skip
+    subprocess.run(command, check=True, capture_output=True, timeout=60)
+    path.chmod(0o644)
+
+
+class Broker:
+    def __init__(self) -> None:
+        # Not pytest's tmp_path: its parent folders are private and the broker runs as another user.
+        # realpath: on a Mac the temp folder is a symlink into /private, which Docker Desktop can share.
+        self.dir = Path(os.path.realpath(tempfile.mkdtemp(prefix="vigilx-mtls-")))
+        self.dir.chmod(0o755)
+        self.backend_password = secrets.token_hex(12)
+        self.legacy_password = secrets.token_hex(12)
+        self.ports = {1884: _free_port(), 8884: _free_port(), 8894: _free_port()}
+        self.process = None
+        self.container = None
+
+        _server_certificate(self.dir)
+        self.pki = TestPki("staging")
+        self.pki.operating_trust(self.dir / "operating-trust.pem")
+        _make_passwd(self.dir, "passwd-backend", "vigilx_backend", self.backend_password)
+        _make_passwd(self.dir, "passwd", "smartguard_staging", self.legacy_password)
+        for name in ("acl-backend", "acl-devices"):  # the REAL files from the repository
+            shutil.copy(CONF.parent / name, self.dir / name)
+
+        in_broker = "/mosquitto/cfg" if USE_DOCKER else str(self.dir)
+        config = render_config(CONF.read_text(), in_broker, self.ports, docker=USE_DOCKER)
+        (self.dir / "mosquitto.conf").write_text(config)
+        for path in self.dir.iterdir():
+            path.chmod(0o644)
+        self._start(in_broker)
+
+    def _start(self, in_broker: str) -> None:
+        if USE_DOCKER:
+            self.container = f"vigilx-mtls-test-{uuid.uuid4().hex[:8]}"
+            publish = [f"-p=127.0.0.1:{p}:{p}" for p in self.ports.values()]
+            subprocess.run(
+                ["docker", "run", "-d", "--rm", "--name", self.container,
+                 "-v", f"{self.dir}:/mosquitto/cfg:ro", *publish, IMAGE,
+                 "mosquitto", "-c", f"{in_broker}/mosquitto.conf"],
+                check=True, capture_output=True, timeout=120,
+            )  # fmt: skip
+        else:
+            self.process = subprocess.Popen(
+                ["mosquitto", "-c", f"{in_broker}/mosquitto.conf"],
+                stderr=subprocess.PIPE, stdout=subprocess.DEVNULL, text=True,
+            )  # fmt: skip
+        deadline = time.time() + 20
+        while time.time() < deadline:
+            try:
+                with socket.create_connection(("127.0.0.1", self.ports[1884]), timeout=1):
+                    return
+            except OSError:
+                time.sleep(0.2)
+        raise RuntimeError("the test broker did not start:\n" + self.logs())
+
+    def logs(self) -> str:
+        if self.container:
+            result = subprocess.run(
+                ["docker", "logs", self.container], capture_output=True, text=True, timeout=30
+            )
+            return result.stdout + result.stderr
+        if self.process:
+            self.process.terminate()
+            return self.process.communicate(timeout=10)[1] or ""
+        return ""
+
+    def stop(self) -> None:
+        if self.container:
+            subprocess.run(["docker", "rm", "-f", self.container], capture_output=True, timeout=60)
+        if self.process:
+            self.process.terminate()
+            self.process.wait(timeout=10)
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+
+@pytest.fixture(scope="module")
+def broker():
+    instance = Broker()
+    yield instance
+    instance.stop()
+
+
+# ── clients ──────────────────────────────────────────────────────────────────
+class Client:
+    """A small MQTT client that records what it receives."""
+
+    def __init__(
+        self, port: int, *, ca: Path, cert=None, key=None, username=None, password=None, tls=True
+    ):
+        self.connected = threading.Event()
+        self.reason = None
+        self.messages: list[tuple[str, bytes]] = []
+        self._lock = threading.Lock()
+        self.client = mqtt.Client(
+            mqtt.CallbackAPIVersion.VERSION2, client_id=f"t-{uuid.uuid4().hex[:10]}"
+        )
+        if tls:
+            self.client.tls_set(
+                ca_certs=str(ca),
+                certfile=str(cert) if cert else None,
+                keyfile=str(key) if key else None,
+                cert_reqs=ssl.CERT_REQUIRED,
+            )
+        if username:
+            self.client.username_pw_set(username, password)
+        self.client.on_connect = self._on_connect
+        self.client.on_message = self._on_message
+        self.port = port
+
+    def _on_connect(self, client, userdata, flags, reason_code, properties):
+        self.reason = reason_code
+        if not reason_code.is_failure:
+            self.connected.set()
+
+    def _on_message(self, client, userdata, message):
+        with self._lock:
+            self.messages.append((message.topic, bytes(message.payload)))
+
+    def open(self, wait: float = 4.0) -> bool:
+        """True if the broker accepted us (a CONNACK with success)."""
+        try:
+            self.client.connect("localhost", self.port, keepalive=30)
+        except (OSError, ssl.SSLError):
+            return False
+        self.client.loop_start()
+        return self.connected.wait(wait)
+
+    def subscribe(self, topic: str) -> None:
+        result, _ = self.client.subscribe(topic, qos=1)
+        assert result == mqtt.MQTT_ERR_SUCCESS
+        time.sleep(0.6)  # let the broker register the subscription
+
+    def publish(self, topic: str, payload: bytes) -> None:
+        self.client.publish(topic, payload, qos=1).wait_for_publish(timeout=3)
+
+    def got(self, topic: str, payload: bytes, wait: float = 2.0) -> bool:
+        deadline = time.time() + wait
+        while time.time() < deadline:
+            with self._lock:
+                if (topic, payload) in self.messages:
+                    return True
+            time.sleep(0.1)
+        return False
+
+    def seen_topics(self) -> set[str]:
+        with self._lock:
+            return {topic for topic, _ in self.messages}
+
+    def close(self) -> None:
+        self.client.loop_stop()
+        self.client.disconnect()
+
+
+@pytest.fixture
+def open_clients():
+    clients: list[Client] = []
+    yield clients
+    for client in clients:
+        client.close()
+
+
+@pytest.fixture
+def server_ca(broker) -> Path:
+    return broker.dir / "chain.pem"
+
+
+@pytest.fixture
+def device(broker, server_ca, open_clients):
+    """connect(serial, kind='operating', pki=None) -> a Client (not yet opened)."""
+
+    def make(serial=SERIAL_A, kind="operating", pki_=None, now=None) -> Client:
+        pki_ = pki_ or broker.pki
+        cert, key = pki_.device_files(broker.dir, serial, kind, now=now)
+        client = Client(broker.ports[8894], ca=server_ca, cert=cert, key=key)
+        open_clients.append(client)
+        return client
+
+    return make
+
+
+@pytest.fixture
+def backend(broker, server_ca, open_clients):
+    client = Client(
+        broker.ports[1884], ca=server_ca, username="vigilx_backend",
+        password=broker.backend_password, tls=False,
+    )  # fmt: skip
+    open_clients.append(client)
+    assert client.open(), broker.logs()
+    return client
+
+
+# ── the certificate door ─────────────────────────────────────────────────────
+def test_a_device_with_an_operating_certificate_connects(device):
+    assert device(SERIAL_A).open()
+
+
+def test_a_birth_certificate_is_refused(device):
+    """The reason for two trees: a birth certificate must never work as a daily ID."""
+    assert not device(SERIAL_A, kind="birth").open()
+
+
+def test_a_device_without_any_certificate_is_refused(broker, server_ca, open_clients):
+    client = Client(broker.ports[8894], ca=server_ca)
+    open_clients.append(client)
+    assert not client.open()
+
+
+def test_a_certificate_with_a_password_but_no_certificate_is_refused(
+    broker, server_ca, open_clients
+):
+    client = Client(
+        broker.ports[8894],
+        ca=server_ca,
+        username="smartguard_staging",
+        password=broker.legacy_password,
+    )
+    open_clients.append(client)
+    assert not client.open()
+
+
+def test_an_expired_certificate_is_refused(device):
+    long_ago = TestPki("staging", created_days_ago=420)
+    expired = device(SERIAL_A, pki_=long_ago, now=long_ago.now)  # valid 365 days from 420 days ago
+    assert not expired.open()
+
+
+def test_a_certificate_from_a_stranger_ca_is_refused(device):
+    other_staging = TestPki("staging")
+    assert not device(SERIAL_A, pki_=other_staging).open()
+
+
+def test_a_production_certificate_is_refused_by_the_staging_broker(device):
+    production = TestPki("production")
+    assert not device("AGS-000001", pki_=production).open()
+
+
+def test_a_working_certificate_proves_the_checks_above_are_real(device):
+    """Positive control: the same helper with the broker's own CA does connect."""
+    assert device("STG-000777").open()
+
+
+# ── a device sees only its own topics ────────────────────────────────────────
+def test_a_device_cannot_read_or_write_another_devices_topics(device, backend):
+    a, b = device(SERIAL_A), device(SERIAL_B)
+    assert a.open() and b.open()
+    a.subscribe("sg/#")
+    b.subscribe("sg/#")
+
+    a.publish(f"sg/{SERIAL_A}/status", b"a-own")
+    b.publish(f"sg/{SERIAL_B}/status", b"b-own")
+    a.publish(f"sg/{SERIAL_B}/cmd/lock", b"a-into-b")  # not allowed
+    time.sleep(0.5)
+
+    assert a.got(f"sg/{SERIAL_A}/status", b"a-own")  # own topic works
+    assert b.got(f"sg/{SERIAL_B}/status", b"b-own")
+    assert f"sg/{SERIAL_B}/status" not in a.seen_topics()  # cannot read the neighbour
+    assert f"sg/{SERIAL_A}/status" not in b.seen_topics()
+    assert not b.got(f"sg/{SERIAL_B}/cmd/lock", b"a-into-b", wait=1.0)  # cannot write to it
+    assert not any(payload == b"a-into-b" for _, payload in b.messages)
+
+
+def test_a_device_cannot_use_topics_outside_sg(device, backend):
+    a = device(SERIAL_A)
+    assert a.open()
+    backend.subscribe("#")
+    a.publish("other/topic", b"x")
+    a.publish("sg/status", b"x")
+    time.sleep(0.5)
+    assert not any(payload == b"x" for _, payload in backend.messages)
+
+
+def test_a_device_cannot_pretend_to_be_another_by_topic_prefix(device, backend):
+    a = device(SERIAL_A)
+    assert a.open()
+    backend.subscribe("sg/#")
+    a.publish(f"sg/{SERIAL_A}x/status", b"look-alike")  # "STG-000001x" is not "STG-000001"
+    time.sleep(0.5)
+    assert not any(payload == b"look-alike" for _, payload in backend.messages)
+
+
+# ── the backend and the devices talk through the broker ──────────────────────
+def test_the_backend_receives_from_devices_and_commands_them(device, backend):
+    a = device(SERIAL_A)
+    assert a.open()
+    a.subscribe(f"sg/{SERIAL_A}/cmd/#")
+    backend.subscribe("sg/+/sensors")
+    backend.subscribe("sg/+/camera/state")
+
+    a.publish(f"sg/{SERIAL_A}/sensors", b"reading")
+    a.publish(f"sg/{SERIAL_A}/camera/state", b"idle")
+    backend.publish(f"sg/{SERIAL_A}/cmd/lock", b"lock")
+
+    assert backend.got(f"sg/{SERIAL_A}/sensors", b"reading")
+    assert backend.got(f"sg/{SERIAL_A}/camera/state", b"idle")
+    assert a.got(f"sg/{SERIAL_A}/cmd/lock", b"lock")
+
+
+def test_the_shared_device_password_does_not_open_the_backend_door(broker, server_ca, open_clients):
+    client = Client(
+        broker.ports[1884], ca=server_ca, username="smartguard_staging",
+        password=broker.legacy_password, tls=False,
+    )  # fmt: skip
+    open_clients.append(client)
+    assert not client.open()
+
+
+def test_the_backend_password_does_not_open_the_legacy_door(broker, server_ca, open_clients):
+    client = Client(
+        broker.ports[8884],
+        ca=server_ca,
+        username="vigilx_backend",
+        password=broker.backend_password,
+    )
+    open_clients.append(client)
+    assert not client.open()
+
+
+def test_the_backend_door_refuses_anonymous_and_wrong_passwords(broker, server_ca, open_clients):
+    anonymous = Client(broker.ports[1884], ca=server_ca, tls=False)
+    wrong = Client(
+        broker.ports[1884],
+        ca=server_ca,
+        username="vigilx_backend",
+        password="wrong-" + secrets.token_hex(4),
+        tls=False,
+    )
+    open_clients.extend([anonymous, wrong])
+    assert not anonymous.open(2) and not wrong.open(2)
+
+
+# ── the legacy door still works exactly as before ────────────────────────────
+def test_legacy_devices_still_connect_with_the_shared_password(broker, server_ca, open_clients):
+    client = Client(
+        broker.ports[8884],
+        ca=server_ca,
+        username="smartguard_staging",
+        password=broker.legacy_password,
+    )
+    open_clients.append(client)
+    assert client.open()
+
+
+def test_the_legacy_door_refuses_a_wrong_password(broker, server_ca, open_clients):
+    client = Client(
+        broker.ports[8884],
+        ca=server_ca,
+        username="smartguard_staging",
+        password="wrong-" + secrets.token_hex(4),
+    )
+    open_clients.append(client)
+    assert not client.open(2)
+
+
+def test_legacy_devices_and_the_backend_still_exchange_messages(
+    broker, server_ca, backend, open_clients
+):
+    legacy = Client(
+        broker.ports[8884],
+        ca=server_ca,
+        username="smartguard_staging",
+        password=broker.legacy_password,
+    )
+    open_clients.append(legacy)
+    assert legacy.open()
+    legacy.subscribe("sg/ESP32_001/cmd/#")
+    backend.subscribe("sg/+/status")
+    legacy.publish("sg/ESP32_001/status", b"online")
+    backend.publish("sg/ESP32_001/cmd/lock", b"lock")
+    assert backend.got("sg/ESP32_001/status", b"online")
+    assert legacy.got("sg/ESP32_001/cmd/lock", b"lock")
+
+
+# ── the configuration file itself ────────────────────────────────────────────
+def _blocks(text: str) -> tuple[list[str], dict[int, list[str]]]:
+    """Global lines, then the lines of each listener (keyed by port)."""
+    header: list[str] = []
+    listeners: dict[int, list[str]] = {}
+    current = header
+    for raw in text.splitlines():
+        line = " ".join(raw.split())  # single spaces: the file aligns columns for reading
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("listener "):
+            port = int(line.split()[1])
+            listeners[port] = current = [line]
+        else:
+            current.append(line)
+    return header, listeners
+
+
+def test_every_door_has_its_own_login_rules():
+    header, listeners = _blocks(CONF.read_text())
+    assert header[0] == "per_listener_settings true"  # must come first
+    assert set(listeners) == {1884, 8884, 8894}
+    for port, lines in listeners.items():
+        assert "allow_anonymous false" in lines, f"listener {port} must say it refuses anonymous"
+        assert not any(line.startswith("allow_anonymous true") for line in lines)
+
+
+def test_nothing_unencrypted_faces_the_internet():
+    _, listeners = _blocks(CONF.read_text())
+    for port, lines in listeners.items():
+        first = lines[0].split()
+        loopback_only = len(first) > 2 and first[2] == "127.0.0.1"
+        encrypted = any(line.startswith("certfile ") for line in lines)
+        assert loopback_only or encrypted, f"listener {port} is open and unencrypted"
+
+
+def test_the_certificate_door_asks_for_a_certificate_and_trusts_only_the_operating_tree():
+    _, listeners = _blocks(CONF.read_text())
+    door = listeners[8894]
+    assert "require_certificate true" in door
+    assert "use_identity_as_username true" in door
+    assert "cafile /etc/mosquitto-staging/operating-trust.pem" in door
+    assert "acl_file /etc/mosquitto-staging/acl-devices" in door
+    assert not any(line.startswith("password_file") for line in door)  # no shared password here
+
+
+def test_the_other_doors_do_not_ask_for_certificates_or_share_password_files():
+    _, listeners = _blocks(CONF.read_text())
+    assert not any("require_certificate" in line for line in listeners[1884] + listeners[8884])
+    passwords = {
+        port: next(line for line in listeners[port] if line.startswith("password_file"))
+        for port in (1884, 8884)
+    }
+    assert passwords[1884] != passwords[8884]  # the backend and the devices never share a file
+
+
+def test_the_acl_files_say_exactly_what_we_intend():
+    devices = [
+        line
+        for line in (CONF.parent / "acl-devices").read_text().splitlines()
+        if line.strip() and not line.startswith("#")
+    ]
+    backend = [
+        line
+        for line in (CONF.parent / "acl-backend").read_text().splitlines()
+        if line.strip() and not line.startswith("#")
+    ]
+    assert devices == ["pattern readwrite sg/%u/#"]
+    assert backend == ["user vigilx_backend", "topic readwrite sg/#"]
+
+
+def test_the_production_template_has_the_same_shape():
+    text = (REPO / "deploy" / "production" / "mosquitto-vigilx.conf").read_text()
+    header, listeners = _blocks(text)
+    assert header[0] == "per_listener_settings true"
+    assert set(listeners) == {1883, 8883, 8893}
+    assert "require_certificate true" in listeners[8893]
+    assert "use_identity_as_username true" in listeners[8893]
+    for name in ("acl-backend", "acl-devices"):
+        assert (REPO / "deploy" / "production" / name).read_text() == (
+            CONF.parent / name
+        ).read_text()

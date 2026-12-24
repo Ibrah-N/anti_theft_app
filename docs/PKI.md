@@ -10,13 +10,21 @@ the card believable. The broker (Mosquitto) accepts a device only if its card ca
 we made. The card never contains the device's secret: the device keeps its **private key** inside
 its chip and proves it owns the card by signing a random challenge during the connection.
 
-We use a chain of stamps, so the most precious one stays locked away:
+We use **two separate trees** of stamps, so the most precious stamps stay locked away and one
+kind of card can never be mistaken for the other:
 
 ```
-Root CA          20 years   OFFLINE. Signs only the two CAs below, a few times in its life.
- ├── Enrollment CA  10 years   Signs BIRTH certificates (made at the factory).
- └── Operating CA    5 years   Signs OPERATING certificates (what the broker accepts).
+Operating tree                                   Enrollment tree
+Operating Root CA   20 years  OFFLINE            Enrollment Root CA   20 years  OFFLINE
+ └── Operating CA    5 years                      └── Enrollment CA   10 years
+      signs OPERATING certificates                     signs BIRTH certificates
+      (what the broker accepts)                        (what the enrollment endpoint accepts)
 ```
+
+The broker trusts **only** the operating tree and the enrollment endpoint trusts **only** the
+enrollment tree. A broker can only trust a whole chain down from a root, so with one shared root it
+would also have accepted birth certificates (we proved this with a real Mosquitto in step 1.5). With
+two roots a birth certificate simply leads to a root the broker has never heard of.
 
 | Certificate | Lifetime | What it may do | Who accepts it |
 |---|---|---|---|
@@ -32,9 +40,9 @@ and request a fresh operating certificate (with a new key pair made inside the c
 
 | | Staging | Production |
 |---|---|---|
-| Root CA | its own, encrypted file on your Mac | its own, **offline**, created at the key ceremony (plan 5.5) |
+| Two root CAs | their own, encrypted files on your Mac | their own, **offline**, created at the key ceremony (plan 5.5) |
 | Issuing CAs | its own, on your Mac | its own, on the provisioning station (ideally a hardware token) |
-| Broker trusts | only the staging root | only the production root |
+| Broker trusts | only the staging operating tree | only the production operating tree |
 | Serial names | `STG-000001` ... | `AGS-000001` ... |
 
 - The environment name is written into every certificate (`OU=staging` or `OU=production`), and
@@ -51,30 +59,39 @@ Use the same Python environment as `check.sh` (it already contains `cryptography
 folder:
 
 ```bash
-python tools/pki/create_root_ca.py --env staging
-python tools/pki/create_issuing_ca.py --env staging --purpose enrollment
+python tools/pki/create_root_ca.py --env staging --tree operating
 python tools/pki/create_issuing_ca.py --env staging --purpose operating
-python tools/pki/verify_chain.py --root ~/vigilx-pki/staging/root-ca.crt \
+python tools/pki/create_root_ca.py --env staging --tree enrollment
+python tools/pki/create_issuing_ca.py --env staging --purpose enrollment
+python tools/pki/verify_chain.py --root ~/vigilx-pki/staging/root-operating-ca.crt \
                                  --issuing ~/vigilx-pki/staging/operating-ca-g1.crt
+python tools/pki/make_trust_bundle.py --env staging --tree operating
 ```
 
 What each does:
 - `create_root_ca.py` asks for a new passphrase **twice** (at least 16 characters; use a few random
-  words and keep it in your password manager) and creates the root.
-- `create_issuing_ca.py` asks for the **root's** passphrase, then a new one for the new CA.
-- `verify_chain.py` checks signature, environment, dates and CA limits and prints the SHA-256
+  words, a **different one for every root and every CA**, and keep them in your password manager)
+  and creates the root of one tree.
+- `create_issuing_ca.py` asks for the passphrase of **its own tree's root**, then a new one for the new CA.
+  An enrollment CA cannot be signed by the operating root, or the reverse: the tool refuses.
+- `verify_chain.py` checks signature, environment, tree, dates and CA limits and prints the SHA-256
   fingerprints. It ends with `CHAIN OK` or `CHAIN NOT VALID`.
+- `make_trust_bundle.py` writes `operating-trust.pem` (or `enrollment-trust.pem`): the public file a
+  server uses to decide whom to trust. It holds that tree's root and every issuing CA generation under
+  it, after checking each one. **`operating-trust.pem` is what goes on the broker** (step 1.5).
 
 Everything is written to `~/vigilx-pki/<env>/` (outside the repository; the tools refuse to write
 inside a git folder and never overwrite an existing file):
 
 | File | Secret? | Meaning |
 |---|---|---|
-| `root-ca.key` | **YES** | Root private key, encrypted with its passphrase. Back it up, then keep it offline. |
-| `root-ca.crt` | no | Root certificate. Public. Goes to the broker. |
+| `root-operating-ca.key`, `root-enrollment-ca.key` | **YES** | Root private keys, each encrypted with its own passphrase. Back them up, then keep them offline. |
+| `root-operating-ca.crt`, `root-enrollment-ca.crt` | no | Root certificates. Public. |
+| `operating-trust.pem` | no | Operating root + operating CA(s). Public. **Goes to the broker.** |
+| `enrollment-trust.pem` | no | Enrollment root + enrollment CA(s). Public. Goes to the enrollment endpoint (step 1.8). |
 | `operating-ca-g1.key` | **YES** | Operating CA private key (encrypted). Lives where device certificates are signed. |
 | `operating-ca-g1.crt` | no | Its certificate. |
-| `operating-ca-g1-chain.pem` | no | The operating CA certificate followed by the root: what a device sends along with its own. |
+| `operating-ca-g1-chain.pem` | no | The operating CA certificate followed by its root. |
 | `enrollment-ca-g1.*` | same | The same three files for the enrollment CA. |
 
 `g1` means "generation 1". The replacement of a CA is `g2` (section 5).
@@ -112,17 +129,17 @@ at least as much life left as the longest certificate it signs.** The tool enfor
 
 | CA | Lifetime | Replace by | Calendar reminder |
 |---|---|---|---|
-| Root | 20 years | year 15 (new root, five years of overlap) | year 14 |
+| Operating and Enrollment roots | 20 years | year 15 (new root, five years of overlap) | year 14 |
 | Enrollment CA | 10 years | year 5 (`--generation 2`) | year 4 |
 | Operating CA | 5 years | year 3 (`--generation 2`); stop using g1 at year 4 | year 2 |
 
-Replacing an issuing CA (the root key is needed, so this is a mini ceremony):
+Replacing an issuing CA (its tree's root key is needed, so this is a mini ceremony):
 
 ```bash
 python tools/pki/create_issuing_ca.py --env staging --purpose operating --generation 2
 ```
 
-Then add the new CA to what the broker trusts, start signing new certificates with it, and let the
+Then rebuild `operating-trust.pem` with `make_trust_bundle.py` and put it on the broker (both CAs are in it during the overlap), start signing new certificates with it, and let the
 devices renew naturally onto it. `verify_chain.py` prints a warning when a CA has less than a year left.
 
 If an **issuing CA key leaks**: revoke that CA (the root signs the revocation), create the next
@@ -142,8 +159,8 @@ with no renewal".
 | 1.1 | Device registry and audit log | done |
 | 1.2 | The CAs and their tools | done |
 | 1.3 | Admin and factory roles and API | done |
-| **1.4** | **Tool that issues certificates from a CSR (birth and operating)**, see `docs/PROVISIONING.md` | **done in this change** |
-| 1.5 | Broker: one login per device, ACLs | |
+| 1.4 | Tool that issues certificates from a CSR (birth and operating), see `docs/PROVISIONING.md` | done |
+| **1.5** | **Broker: one login per device, ACLs; two separate trees**, see `docs/BROKER.md` | **done in this change** |
 | 1.6 | Revocation and the CRL | |
 | 1.7 | Backend checks device status | |
 | 1.8 | Device HTTP API with client certificates, and the enrollment host | |

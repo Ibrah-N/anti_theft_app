@@ -130,7 +130,7 @@ def _issue(args, prompts: Prompts, registry_factory: RegistryFactory, kind, ca_p
     ca_dir = (args.ca_dir or Path("~/vigilx-pki").expanduser() / env).expanduser()
     stem = f"{ca_purpose.value}-ca-g{args.generation}"
     ca_cert = pki.load_certificate(ca_dir / f"{stem}.crt")
-    root_cert = pki.load_certificate(ca_dir / "root-ca.crt")
+    root_cert = pki.load_certificate(ca_dir / f"root-{ca_purpose.value}-ca.crt")
     if pki.environment_of(ca_cert) != env:
         raise pki.PkiError(f"{stem}.crt belongs to {pki.environment_of(ca_cert)!r}, not {env!r}")
     if pki.ca_purpose_of(ca_cert) is not ca_purpose:

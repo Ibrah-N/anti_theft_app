@@ -75,29 +75,40 @@ def _parser(description: str) -> argparse.ArgumentParser:
 
 
 def create_root_main(argv: Sequence[str] | None = None, prompts: Prompts | None = None) -> int:
-    args = _parser("Create the root CA for one environment.").parse_args(argv)
+    parser = _parser("Create a root CA for one tree of one environment.")
+    parser.add_argument(
+        "--tree",
+        required=True,
+        choices=["operating", "enrollment"],
+        help="operating: what the broker trusts. enrollment: what the enrollment endpoint trusts.",
+    )
+    args = parser.parse_args(argv)
     prompts = prompts or TerminalPrompts()
+    tree = pki.Purpose(args.tree)
     try:
         _confirm_production(args.env, prompts)
         out = pki.prepare_output_dir(args.out or _default_dir(args.env))
-        key_path, cert_path = out / "root-ca.key", out / "root-ca.crt"
+        key_path, cert_path = out / f"root-{tree.value}-ca.key", out / f"root-{tree.value}-ca.crt"
         for path in (key_path, cert_path):
             if path.exists():
                 raise pki.PkiError(f"{path} already exists. Refusing to overwrite it.")
-        passphrase = _new_passphrase(prompts, "root CA")
+        passphrase = _new_passphrase(prompts, f"{tree.value} root CA")
 
         key = pki.new_private_key()
-        cert = pki.create_root(args.env, key)
+        cert = pki.create_root(args.env, key, tree)
         pki.write_private_key(key_path, key, passphrase)
         pki.write_certificate(cert_path, cert)
     except pki.PkiError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
-    _describe(f"Root CA created ({args.env})", cert, [cert_path, key_path])
+    _describe(
+        f"{tree.value.capitalize()} root CA created ({args.env})", cert, [cert_path, key_path]
+    )
     print(
-        "\nNEXT: copy root-ca.key to TWO encrypted USB sticks stored in two places, then keep it\n"
-        "off every networked computer. The .crt file is public and may be shared."
+        f"\nNEXT: copy {key_path.name} to TWO encrypted USB sticks stored in two places, then keep it\n"
+        "off every networked computer. The .crt file is public and may be shared.\n"
+        "Use a DIFFERENT passphrase for each root and each CA."
     )
     return 0
 
@@ -126,8 +137,11 @@ def create_issuing_main(argv: Sequence[str] | None = None, prompts: Prompts | No
             if path.exists():
                 raise pki.PkiError(f"{path} already exists. Refusing to overwrite it.")
 
-        root_cert = pki.load_certificate(out / "root-ca.crt")
-        root_key = pki.load_private_key(out / "root-ca.key", prompts.secret("Root CA passphrase: "))
+        root_cert = pki.load_certificate(out / f"root-{purpose.value}-ca.crt")
+        root_key = pki.load_private_key(
+            out / f"root-{purpose.value}-ca.key",
+            prompts.secret(f"{purpose.value.capitalize()} root CA passphrase: "),
+        )
         passphrase = _new_passphrase(prompts, f"{purpose.value} CA")
 
         key = pki.new_private_key()
@@ -153,11 +167,56 @@ def create_issuing_main(argv: Sequence[str] | None = None, prompts: Prompts | No
     return 0
 
 
+def trust_bundle_main(argv: Sequence[str] | None = None) -> int:
+    """Build the public file a server uses to decide whom to trust (broker or enrollment endpoint)."""
+    parser = _parser(
+        "Build the trust file for one tree: its root plus every issuing CA generation under it."
+    )
+    parser.add_argument(
+        "--tree",
+        required=True,
+        choices=["operating", "enrollment"],
+        help="operating: for the MQTT broker and device API. enrollment: for the enrollment endpoint.",
+    )
+    args = parser.parse_args(argv)
+    tree = pki.Purpose(args.tree)
+    try:
+        out = pki.prepare_output_dir(args.out or _default_dir(args.env))
+        root = pki.load_certificate(out / f"root-{tree.value}-ca.crt")
+        issuing_paths = sorted(out.glob(f"{tree.value}-ca-g*.crt"))
+        issuing_paths = [p for p in issuing_paths if not p.name.endswith("-chain.pem")]
+        if not issuing_paths:
+            raise pki.PkiError(f"no {tree.value}-ca-g*.crt found in {out}")
+        issuing = [pki.load_certificate(p) for p in issuing_paths]
+        if pki.environment_of(root) != args.env:
+            raise pki.PkiError(
+                f"the root belongs to {pki.environment_of(root)!r}, not {args.env!r}"
+            )
+        if pki.root_tree_of(root) is not tree:
+            raise pki.PkiError(f"root-{tree.value}-ca.crt is not the {tree.value} root")
+        for path, cert in zip(issuing_paths, issuing, strict=True):
+            report = pki.check_chain(root, cert)
+            if not report.ok:
+                raise pki.PkiError(f"{path.name}: " + "; ".join(report.problems))
+        target = out / f"{tree.value}-trust.pem"
+        pki.write_chain(target, root, *issuing)
+    except (pki.PkiError, FileNotFoundError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    print(f"Trust file written: {target}")
+    print(f"  contains the {tree.value} root and {len(issuing)} issuing CA(s). It is public.")
+    for cert in (root, *issuing):
+        print(f"  {cert.subject.rfc4514_string()}  SHA-256 {pki.fingerprint(cert)}")
+    return 0
+
+
 def verify_main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Check that an issuing CA is valid under a root CA."
     )
-    parser.add_argument("--root", required=True, type=Path, help="root-ca.crt")
+    parser.add_argument(
+        "--root", required=True, type=Path, help="root-operating-ca.crt or root-enrollment-ca.crt"
+    )
     parser.add_argument(
         "--issuing", required=True, type=Path, help="an enrollment-ca-gN.crt or operating-ca-gN.crt"
     )

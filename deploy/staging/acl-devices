@@ -1,0 +1,3 @@
+# %u is the device's name taken from its certificate (for example STG-000123).
+# So STG-000123 can use sg/STG-000123/... and nothing else.
+pattern readwrite sg/%u/#

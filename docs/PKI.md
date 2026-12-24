@@ -95,6 +95,7 @@ inside a git folder and never overwrite an existing file):
 | **Factory** (plan 5.1) | The device makes its own key pair inside the chip and sends a request (CSR). The enrollment CA signs a **birth** certificate; the operating CA signs the first **operating** certificate. The device is registered in the device registry (`devices`, `device_certificates`). |
 | **Normal life** | The device connects to MQTT with its operating certificate. The broker reads the device name from it and allows only that device's own topics. |
 | **Renewal** (about 60 days before expiry) | The device sends a new request over its still-valid operating certificate. The server signs a new certificate. The device switches over and confirms. Renewal times are randomised so the fleet never renews all at once. |
+| **Birth certificate renewal** (starts about 12 months before its 5 years end) | The birth **key** never changes, it stays inside the chip. Only the **certificate** is replaced: the device sends a new request for the same key over its still-valid birth certificate and the enrollment endpoint signs a new one. Built in step 1.10. If a board sits switched off until its birth certificate has expired, whether the enrollment endpoint accepts it for a limited grace period is decided in 1.10; without a grace period the board needs a service visit. |
 | **Operating certificate lapsed** (car parked for months) | The device falls back to its birth certificate, asks the enrollment endpoint for a new operating certificate and carries on. No customer action. |
 | **Operating certificate revoked** (suspected compromise) | The broker refuses it within about a minute. Re-enrollment through the birth certificate needs the **owner's approval in the app**; the owner is notified and the event is audited. |
 | **Stolen** | The owner marks the device stolen. Its certificates are revoked, the backend drops its messages and re-enrollment is refused. |
@@ -139,9 +140,9 @@ with no renewal".
 | Plan step | What | State |
 |---|---|---|
 | 1.1 | Device registry and audit log | done |
-| **1.2** | **This: the CAs and their tools** | **done in this change** |
-| 1.3 | Admin and factory roles and API | next |
-| 1.4 | Tool that issues certificates from a CSR (birth and operating) | |
+| 1.2 | The CAs and their tools | done |
+| 1.3 | Admin and factory roles and API | done |
+| **1.4** | **Tool that issues certificates from a CSR (birth and operating)**, see `docs/PROVISIONING.md` | **done in this change** |
 | 1.5 | Broker: one login per device, ACLs | |
 | 1.6 | Revocation and the CRL | |
 | 1.7 | Backend checks device status | |

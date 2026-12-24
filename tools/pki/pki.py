@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import datetime as dt
 import os
+import re
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -32,7 +33,7 @@ from pathlib import Path
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
-from cryptography.x509.oid import NameOID
+from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
 ENVIRONMENTS = ("staging", "production")
 ORGANIZATION = "AGIES"
@@ -193,6 +194,149 @@ def _ca_key_usage() -> x509.KeyUsage:
 def fingerprint(cert: x509.Certificate) -> str:
     """SHA-256 fingerprint as lower-case hex: how a certificate is identified everywhere."""
     return cert.fingerprint(hashes.SHA256()).hex()
+
+
+# ── device certificates (step 1.4) ───────────────────────────────────────────
+class CertKind(StrEnum):
+    """The two certificates a device carries (see docs/PKI.md)."""
+
+    BIRTH = "birth"  # signed by the Enrollment CA
+    OPERATING = "operating"  # signed by the Operating CA
+
+
+# Which CA signs which kind of device certificate.
+SIGNED_BY = {CertKind.BIRTH: Purpose.ENROLLMENT, CertKind.OPERATING: Purpose.OPERATING}
+
+# Lifetimes in days. They must stay inside the limits the factory API accepts.
+DEVICE_VALIDITY_DAYS = {CertKind.BIRTH: 5 * 365, CertKind.OPERATING: 365}
+
+SERIAL_PATTERN = {"staging": re.compile(r"STG-\d{6}"), "production": re.compile(r"AGS-\d{6}")}
+
+
+def ca_purpose_of(cert: x509.Certificate) -> Purpose | None:
+    """Which kind of CA a certificate is, read from its common name (see ca_name)."""
+    values = cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
+    name = str(values[0].value) if values else ""
+    for purpose in (Purpose.ENROLLMENT, Purpose.OPERATING):
+        if name.startswith(f"{ORGANIZATION} {purpose.value.capitalize()} CA "):
+            return purpose
+    return None
+
+
+@dataclass(frozen=True)
+class CheckedRequest:
+    serial: str
+    public_key: ec.EllipticCurvePublicKey
+
+
+def check_csr(pem: bytes, env: str) -> CheckedRequest:
+    """Accept a certificate request only if it is exactly what a vigilX board sends.
+
+    We never copy anything from a request except its public key and its serial. Anything else it
+    asks for (CA powers, alternative names, key usages, extra name fields) is refused outright:
+    a request that asks for more than it should is a sign that something is wrong.
+    """
+    _check_env(env)
+    try:
+        csr = x509.load_pem_x509_csr(pem)
+    except ValueError:
+        raise PkiError("the file is not a PEM certificate request (CSR)") from None
+    if not csr.is_signature_valid:
+        raise PkiError("the request's signature is invalid (the sender does not hold the key)")
+    if not isinstance(csr.public_key(), ec.EllipticCurvePublicKey) or not isinstance(
+        csr.public_key().curve, ec.SECP256R1
+    ):
+        raise PkiError("the request's key must be ECDSA P-256 (the only curve we accept)")
+    public_key = csr.public_key()
+    assert isinstance(public_key, ec.EllipticCurvePublicKey)
+    if not isinstance(csr.signature_hash_algorithm, hashes.SHA256):
+        raise PkiError("the request must be signed with SHA-256")
+
+    attributes = list(csr.subject)
+    if len(attributes) != 1 or attributes[0].oid != NameOID.COMMON_NAME:
+        raise PkiError("the request's name must be exactly one common name (CN=<serial>)")
+    serial = str(attributes[0].value)
+    if not SERIAL_PATTERN[env].fullmatch(serial):
+        example = "STG-000123" if env == "staging" else "AGS-000123"
+        raise PkiError(f"{serial!r} is not a valid {env} serial (for example {example})")
+    if len(csr.extensions) or len(list(csr.attributes)):
+        raise PkiError(
+            "the request asks for extensions or attributes. We build the certificate ourselves "
+            "and accept only the public key and the serial."
+        )
+    return CheckedRequest(serial=serial, public_key=public_key)
+
+
+def sign_device_certificate(
+    env: str,
+    kind: CertKind,
+    request: CheckedRequest,
+    ca_cert: x509.Certificate,
+    ca_key: ec.EllipticCurvePrivateKey,
+    *,
+    now: dt.datetime | None = None,
+) -> x509.Certificate:
+    """Make a device certificate. It is a leaf (cannot sign anything) and can only identify a client."""
+    _check_env(env)
+    if SERIAL_PATTERN[env].fullmatch(request.serial) is None:
+        raise PkiError(f"{request.serial!r} is not a valid {env} serial")
+    if environment_of(ca_cert) != env:
+        raise PkiError(
+            f"refusing to sign: the CA belongs to environment {environment_of(ca_cert)!r}, "
+            f"not {env!r}. Staging and production must never be mixed."
+        )
+    if ca_purpose_of(ca_cert) is not SIGNED_BY[kind]:
+        raise PkiError(
+            f"a {kind.value} certificate must be signed by the {SIGNED_BY[kind].value} CA, "
+            f"not by {ca_purpose_of(ca_cert).value if ca_purpose_of(ca_cert) else 'this certificate'}"
+        )
+    if ca_cert.public_key() != ca_key.public_key():
+        raise PkiError("the CA key does not match the CA certificate")
+
+    now = now or dt.datetime.now(dt.UTC)
+    if now > ca_cert.not_valid_after_utc or now < ca_cert.not_valid_before_utc:
+        raise PkiError("the CA certificate is not valid right now")
+    not_before, not_after = _validity(DEVICE_VALIDITY_DAYS[kind], ca_cert.not_valid_after_utc, now)
+    subject = x509.Name(
+        [
+            x509.NameAttribute(NameOID.ORGANIZATION_NAME, ORGANIZATION),
+            x509.NameAttribute(NameOID.ORGANIZATIONAL_UNIT_NAME, env),
+            x509.NameAttribute(NameOID.COMMON_NAME, request.serial),
+        ]
+    )
+    return (
+        x509.CertificateBuilder()
+        .subject_name(subject)
+        .issuer_name(ca_cert.subject)
+        .public_key(request.public_key)
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(not_before)
+        .not_valid_after(not_after)
+        .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+        .add_extension(
+            x509.KeyUsage(
+                digital_signature=True,
+                content_commitment=False,
+                key_encipherment=False,
+                data_encipherment=False,
+                key_agreement=False,
+                key_cert_sign=False,
+                crl_sign=False,
+                encipher_only=False,
+                decipher_only=False,
+            ),
+            critical=True,
+        )
+        .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.CLIENT_AUTH]), critical=False)
+        .add_extension(
+            x509.SubjectKeyIdentifier.from_public_key(request.public_key), critical=False
+        )
+        .add_extension(
+            x509.AuthorityKeyIdentifier.from_issuer_public_key(ca_cert.public_key()),
+            critical=False,
+        )
+        .sign(ca_key, hashes.SHA256())
+    )
 
 
 # ── passphrases ──────────────────────────────────────────────────────────────

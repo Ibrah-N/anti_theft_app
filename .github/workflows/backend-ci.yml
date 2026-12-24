@@ -48,6 +48,9 @@ jobs:
           cache: pip
           cache-dependency-path: backend/requirements*.txt
 
+      - name: Install ffmpeg (needed by the clip upload tests)
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+
       - name: Install dependencies
         run: pip install --require-hashes -r requirements-dev.txt
 

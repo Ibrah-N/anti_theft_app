@@ -246,3 +246,128 @@ def change_status(
     )
     db.flush()
     return Outcome(created=True, device=device)
+
+
+# ── admin actions: block a stolen board, restore it, retire it, revoke one certificate ──
+ADMIN_STATUSES = {
+    DeviceStatus.STOLEN.value,
+    DeviceStatus.ACTIVE.value,
+    DeviceStatus.RETIRED.value,
+}
+MIN_REASON = 3
+
+
+def _require_reason(reason: str | None) -> str:
+    if not reason or len(reason.strip()) < MIN_REASON:
+        raise RegistryError(422, "A reason is required")
+    return reason.strip()[:200]
+
+
+def admin_change_status(
+    db: Session,
+    *,
+    serial: str,
+    new_status: DeviceStatus,
+    reason: str | None,
+    actor_id: int,
+    ip: str | None,
+    now: datetime | None = None,
+) -> Outcome:
+    """Block (stolen), restore (back to active) or permanently retire a board.
+
+    * stolen  is reversible: certificates stay valid, but the broker's allow-list drops the board
+      within about a minute and the backend ignores it (step 1.7).
+    * retired is permanent: every live certificate is revoked as well.
+    """
+    now = now or datetime.now(UTC)
+    device = get_device(db, serial)
+    old_status = device.status
+    if new_status.value not in ADMIN_STATUSES:
+        raise RegistryError(422, "An administrator may set stolen, active or retired")
+    if new_status.value == old_status:
+        return Outcome(created=False, device=device)  # already there: a retry
+    reason_text = _require_reason(reason)
+
+    if old_status == DeviceStatus.RETIRED.value:
+        raise RegistryError(409, "A retired device cannot be changed")
+    if new_status is DeviceStatus.STOLEN and old_status != DeviceStatus.ACTIVE.value:
+        raise RegistryError(
+            409, f"Only an active device can be marked stolen (this one is {old_status})"
+        )
+    if new_status is DeviceStatus.ACTIVE and old_status != DeviceStatus.STOLEN.value:
+        raise RegistryError(
+            409, f"Only a stolen device can be restored to active (this one is {old_status})"
+        )
+
+    revoked = 0
+    if new_status is DeviceStatus.RETIRED:
+        for cert in device.certificates:
+            if cert.revoked_at is None:
+                cert.revoked_at = now
+                cert.revoke_reason = f"admin: {reason_text}"[:200]
+                revoked += 1
+
+    device.status = new_status.value
+    details: dict[str, object] = {
+        "from": old_status,
+        "to": new_status.value,
+        "reason": reason_text,
+        "via": "admin",
+    }
+    if revoked:
+        details["certificates_revoked"] = revoked
+    record_audit(
+        db,
+        action="device.status_changed",
+        actor_type=ActorType.USER,
+        actor_id=actor_id,
+        target_type="device",
+        target_id=serial,
+        ip=ip,
+        details=details,
+    )
+    db.flush()
+    return Outcome(created=True, device=device)
+
+
+def revoke_certificate(
+    db: Session,
+    *,
+    serial: str,
+    purpose: CertificatePurpose,
+    reason: str | None,
+    actor_id: int,
+    ip: str | None,
+    now: datetime | None = None,
+) -> Outcome:
+    """Revoke the live certificate of one kind. Repeating the call changes nothing."""
+    now = now or datetime.now(UTC)
+    device = get_device(db, serial)
+    reason_text = _require_reason(reason)
+    of_kind = [c for c in device.certificates if c.purpose == purpose.value]
+    if not of_kind:
+        raise RegistryError(404, f"The device has no {purpose.value} certificate")
+    to_revoke = [c for c in of_kind if c.revoked_at is None]
+    if not to_revoke:
+        return Outcome(created=False, device=device)  # already revoked: a retry
+
+    for cert in to_revoke:
+        cert.revoked_at = now
+        cert.revoke_reason = f"admin: {reason_text}"[:200]
+        record_audit(
+            db,
+            action="device.certificate_revoked",
+            actor_type=ActorType.USER,
+            actor_id=actor_id,
+            target_type="device",
+            target_id=serial,
+            ip=ip,
+            details={
+                "purpose": purpose.value,
+                "cert_serial": cert.cert_serial,
+                "fingerprint": cert.fingerprint_sha256,
+                "reason": reason_text,
+            },
+        )
+    db.flush()
+    return Outcome(created=True, device=device)

@@ -27,6 +27,17 @@ class StatusChange(BaseModel):
     reason: str | None = Field(default=None, max_length=200)
 
 
+class AdminStatusChange(BaseModel):
+    """An administrator blocks (stolen), restores (active) or retires a board."""
+
+    status: Literal["stolen", "active", "retired"]
+    reason: str = Field(min_length=3, max_length=200)
+
+
+class CertificateRevoke(BaseModel):
+    reason: str = Field(min_length=3, max_length=200)
+
+
 class CertificateOut(BaseModel):
     purpose: str
     cert_serial: str

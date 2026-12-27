@@ -39,7 +39,8 @@ In the repository:
 | File | What |
 |---|---|
 | `deploy/staging/mosquitto-staging.conf` | the staging broker config (three doors) |
-| `deploy/staging/acl-backend`, `acl-devices` | who may use which topics |
+| `deploy/staging/acl-backend` | the backend may use every `sg/` topic |
+| `tools/revocation/acl_sync.py` | **generates** `acl-devices` (the guest list) from the device registry: see `docs/REVOCATION.md` |
 | `deploy/production/mosquitto-vigilx.conf` + ACL files | the **template** for production. Not applied yet |
 | `backend/tests/test_mqtt_mtls.py` | starts a real Mosquitto with these exact files and tries to break in |
 
@@ -50,7 +51,8 @@ On the staging server (`/etc/mosquitto-staging/`):
 | `mosquitto.conf` | no | copy of the repo file |
 | `passwd-backend` | **yes** | the backend's password (hashed) |
 | `passwd` | **yes** | the old shared device password (hashed), unchanged |
-| `acl-backend`, `acl-devices` | no | copies of the repo files |
+| `acl-backend` | no | copy of the repo file |
+| `acl-devices` | no | **generated** every 15 seconds by `vigilx-acl-sync` (step 1.6a). Do not edit by hand |
 | `operating-trust.pem` | no | public: operating root + operating CA(s). Made on your Mac with `make_trust_bundle.py` |
 | `certs/*.pem` | privkey: **yes** | the Let's Encrypt server certificate, unchanged |
 
@@ -58,8 +60,8 @@ The server never holds a CA private key.
 
 ## 3. What this step does not do
 
-* **No revocation yet.** A certificate stays accepted until its expiry. Step 1.6 adds the revocation list (it needs its own design: the list must be signed by the operating CA key, and the server must not hold that key).
-* **No status check yet.** The broker accepts any valid operating certificate, including one for a board that was never sold. Step 1.7 makes the backend ignore devices that are not `active`.
+* **Revocation is step 1.6.** Since **1.6a** a stolen, retired or revoked board is dropped from the broker's guest list within about half a minute and gets nothing (`docs/REVOCATION.md`). The signed revocation list that refuses its *connection* too is **1.6b** (the list must be signed by the operating CA key, and the server must not hold that key).
+* **No backend status check yet.** Step 1.7 makes the backend ignore devices that are not `active`.
 * The topic names must equal the certificate name. New boards use `sg/<serial>/...`. Existing prototypes keep their old names on the legacy door.
 
 ## 4. The tests
@@ -90,6 +92,8 @@ Do this once on staging, in order. Nothing here touches production.
 
 The exact commands, with a check after each, are given when you run this step.
 
+> **Since step 1.6a** `acl-devices` is no longer copied from the repository: `vigilx-acl-sync` generates it from the registry, and a board that is not `unclaimed` or `active` with a live operating certificate gets no topics. For a staging that already runs 1.5, follow `docs/REVOCATION.md` section 7. For a brand-new broker, run the program once with `--no-reload` before the first start.
+
 ## 6. Production rollout (later, not part of this step)
 
 Use the six-step release in `docs/WORKFLOW.md` section 4 plus the broker change:
@@ -99,7 +103,7 @@ first keep the old user valid on door 1 next to `vigilx_backend`, move the backe
 
 ## 7. Rolling back
 
-Restore the copies from the backup (`mosquitto.conf`, the password file, `backend.env`) and restart `mosquitto-staging` and then `vigilx-staging`. The legacy door never changed, so prototype boards are not affected either way.
+Restore the copies from the backup (`mosquitto.conf`, the password file, `backend.env`) and restart `mosquitto-staging` and then `vigilx-staging`. The legacy door never changed, so prototype boards are not affected either way. To undo only step 1.6a, see `docs/REVOCATION.md` section 10.
 
 ## 8. Troubleshooting
 

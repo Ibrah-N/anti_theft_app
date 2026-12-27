@@ -1,0 +1,28 @@
+# /etc/systemd/system/vigilx-acl-sync.service   (PRODUCTION: TEMPLATE, not applied yet)
+# Keeps the broker's device allow-list (/etc/mosquitto/acl-devices) in step with the
+# device registry. Started every 15 seconds by vigilx-acl-sync.timer. Step 1.6a, docs/REVOCATION.md.
+#
+# It runs as root only because it must hand the file to the broker's user and signal the broker.
+# It holds no CA key and reads just two database tables, with a read-only database login whose
+# address lives in /etc/vigilx/acl-sync.env (root only, never in git).
+[Unit]
+Description=VigilX production: sync the broker's device allow-list from the registry
+After=postgresql.service mosquitto.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/vigilx/acl-sync.env
+# -I: ignore every environment variable and folder that could slip in other code.
+# The script is a root-owned copy in /usr/local/sbin, NOT the repository (which another user can write).
+ExecStart=/root/vigilx-venv-next/bin/python -I /usr/local/sbin/vigilx-acl-sync \
+    --env production \
+    --acl /etc/mosquitto/acl-devices \
+    --state /var/lib/vigilx-acl-sync/production.json \
+    --unit mosquitto
+StateDirectory=vigilx-acl-sync
+TimeoutStartSec=60
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=full
+ReadWritePaths=/etc/mosquitto /var/lib/vigilx-acl-sync

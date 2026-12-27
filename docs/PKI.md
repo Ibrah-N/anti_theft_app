@@ -160,8 +160,9 @@ with no renewal".
 | 1.2 | The CAs and their tools | done |
 | 1.3 | Admin and factory roles and API | done |
 | 1.4 | Tool that issues certificates from a CSR (birth and operating), see `docs/PROVISIONING.md` | done |
-| **1.5** | **Broker: one login per device, ACLs; two separate trees**, see `docs/BROKER.md` | **done in this change** |
-| 1.6 | Revocation and the CRL | |
+| **1.5** | **Broker: one login per device, ACLs; two separate trees**, see `docs/BROKER.md` | done |
+| **1.6a** | **Instant revocation: administrator block/revoke endpoints and the broker's guest list**, see `docs/REVOCATION.md` | **done in this change** |
+| 1.6b | Signed revocation list (CRL) for new connections | |
 | 1.7 | Backend checks device status | |
 | 1.8 | Device HTTP API with client certificates, and the enrollment host | |
 | 1.9 | Simulator as a real device | |

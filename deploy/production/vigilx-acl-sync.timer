@@ -1,0 +1,13 @@
+# /etc/systemd/system/vigilx-acl-sync.timer   (PRODUCTION: TEMPLATE, not applied yet)
+# Runs the sync 30 seconds after boot, then 15 seconds after each run finishes (so two runs never
+# overlap). A revoked or blocked board is cut off within about this long.
+[Unit]
+Description=VigilX production: run the allow-list sync every 15 seconds
+
+[Timer]
+OnBootSec=30
+OnUnitInactiveSec=15
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

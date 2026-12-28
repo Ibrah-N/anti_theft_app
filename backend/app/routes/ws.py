@@ -9,7 +9,7 @@ from app.core.database import SessionLocal
 from app.core.security import decode_token
 from app.models.user import User
 from app.models.vehicle import Vehicle
-from app.services import webrtc_signaling
+from app.services import board_gate, webrtc_signaling
 from app.services.mqtt_service import mqtt_service
 from app.services.websocket_service import ws_manager
 
@@ -109,15 +109,20 @@ async def websocket_endpoint(
                     )
                     continue
 
-            if msg_type == "webrtc_answer":
-                mqtt_service.publish_webrtc_answer(vehicle.device_id, payload.get("sdp"), call_id)
-            elif msg_type == "webrtc_ice":
-                candidate = {
-                    "candidate": payload.get("candidate"),
-                    "sdpMid": payload.get("sdpMid"),
-                    "sdpMLineIndex": payload.get("sdpMLineIndex"),
-                }
-                mqtt_service.publish_webrtc_ice(vehicle.device_id, candidate, call_id)
+            try:
+                if msg_type == "webrtc_answer":
+                    mqtt_service.publish_webrtc_answer(
+                        vehicle.device_id, payload.get("sdp"), call_id
+                    )
+                elif msg_type == "webrtc_ice":
+                    candidate = {
+                        "candidate": payload.get("candidate"),
+                        "sdpMid": payload.get("sdpMid"),
+                        "sdpMLineIndex": payload.get("sdpMLineIndex"),
+                    }
+                    mqtt_service.publish_webrtc_ice(vehicle.device_id, candidate, call_id)
+            except board_gate.BoardNotAllowed:
+                continue  # a blocked board gets nothing (already logged)
             # else: unknown/irrelevant message type — ignore silently
 
     except WebSocketDisconnect:

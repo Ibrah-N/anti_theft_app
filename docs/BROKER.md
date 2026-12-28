@@ -1,30 +1,29 @@
 # The MQTT broker and device certificates (step 1.5)
 
-How the Mosquitto broker lets boards in with a certificate instead of a shared password. Picture
+How the Mosquitto broker lets boards in with a certificate. There is no shared device password any more (removed in step 1.7). Picture
 version: `docs/DEVICE-IDENTITY-EXPLAINED.md`. How certificates are made: `docs/PKI.md` and
 `docs/PROVISIONING.md`.
 
 ## 1. What changed, in plain words
 
-The broker now has **three doors**. Each door has its own rules (`per_listener_settings true`).
+The broker has **two doors**. Each door has its own rules (`per_listener_settings true`).
 
 | Door | Port (staging / production) | Who uses it | How they prove themselves |
 |---|---|---|---|
 | 1. Backend | 1884 / 1883, this machine only | the vigilX backend | its own username and password (`vigilx_backend`), allowed every `sg/` topic |
-| 2. **Legacy** devices | 8884 / 8883 | prototype boards that exist today | the old shared password, exactly as before. Closed later, once every board has a certificate |
-| 3. **Certificate** devices | 8894 / 8893 | boards with an operating certificate | their certificate. No password |
+| 2. **Certificate** devices | 8894 / 8893 | boards with an operating certificate | their certificate. **No password exists for devices** |
 
 ```mermaid
 flowchart LR
-    BOARD["Board with certificate"] -- "8894 / 8893 (encrypted, certificate)" --> D3["Door 3"]
-    OLD["Prototype board (shared password)"] -- "8884 / 8883 (encrypted, password)" --> D2["Door 2 (legacy)"]
+    BOARD["Board with certificate"] -- "8894 / 8893 (encrypted, certificate)" --> D2["Door 2"]
     BACK["vigilX backend"] -- "1884 / 1883 (this machine only)" --> D1["Door 1"]
     D1 --> B(("Mosquitto"))
     D2 --> B
-    D3 --> B
 ```
 
-On door 3:
+**Step 1.7 removed the old third door** (port 8884 / 8883: prototype boards with one shared password). Nothing is kept for it. A board that is not in the device registry with a live operating certificate cannot connect, and the backend ignores it even if it could (`docs/REGISTRY-GATE.md`).
+
+On door 2 (the certificate door):
 * The broker trusts **only the operating tree** (`operating-trust.pem`). A **birth** certificate leads to the enrollment root, which the broker does not know, so it is refused. A certificate from another CA, another environment, or an expired one is refused too.
 * The device's **name from its certificate** (for example `STG-000123`) becomes its MQTT username.
 * The ACL `pattern readwrite sg/%u/#` lets `STG-000123` use `sg/STG-000123/...` and nothing else. It cannot read or command another board.
@@ -38,7 +37,7 @@ In the repository:
 
 | File | What |
 |---|---|
-| `deploy/staging/mosquitto-staging.conf` | the staging broker config (three doors) |
+| `deploy/staging/mosquitto-staging.conf` | the staging broker config (two doors) |
 | `deploy/staging/acl-backend` | the backend may use every `sg/` topic |
 | `tools/revocation/acl_sync.py` | **generates** `acl-devices` (the guest list) from the device registry: see `docs/REVOCATION.md` |
 | `deploy/production/mosquitto-vigilx.conf` + ACL files | the **template** for production. Not applied yet |
@@ -50,7 +49,6 @@ On the staging server (`/etc/mosquitto-staging/`):
 |---|---|---|
 | `mosquitto.conf` | no | copy of the repo file |
 | `passwd-backend` | **yes** | the backend's password (hashed) |
-| `passwd` | **yes** | the old shared device password (hashed), unchanged |
 | `acl-backend` | no | copy of the repo file |
 | `crl.pem` | no | **generated** by `vigilx-acl-sync` (step 1.6b) from lists signed on the provisioning computer. Do not edit by hand |
 | `acl-devices` | no | **generated** every 15 seconds by `vigilx-acl-sync` (step 1.6a). Do not edit by hand |
@@ -62,17 +60,17 @@ The server never holds a CA private key.
 ## 3. What this step does not do
 
 * **Revocation is step 1.6.** Since **1.6a** a stolen, retired or revoked board is dropped from the broker's guest list within about half a minute and gets nothing (`docs/REVOCATION.md`). Since **1.6b** a signed revocation list (`crl.pem`, signed on the provisioning computer) also refuses a revoked certificate's *connection* at the handshake (`docs/REVOCATION-CRL.md`). Add `crlfile` only after `crl.pem` exists: the broker will not start without it.
-* **No backend status check yet.** Step 1.7 makes the backend ignore devices that are not `active`.
-* The topic names must equal the certificate name. New boards use `sg/<serial>/...`. Existing prototypes keep their old names on the legacy door.
+* **The backend checks every board too** (step 1.7, `docs/REGISTRY-GATE.md`): it drops messages from, and refuses commands to, any board the registry does not allow.
+* The topic names must equal the certificate name. Boards use `sg/<serial>/...` where `<serial>` is the registry serial.
 
 ## 4. The tests
 
 `./scripts/check.sh` (and CI) start a real Mosquitto 2.0.18 in Docker from the repo's own config and check:
 a valid operating certificate connects; birth, expired, stranger-CA, other-environment and no certificate are refused;
 a board cannot read or write another board's topics, or topics outside `sg/`;
-the backend and boards exchange messages; the shared password does not open the backend door and the
-backend password does not open the legacy door; the legacy door still works; and the config file itself
-has the required lines (every door refuses anonymous logins, nothing unencrypted faces the internet).
+the backend and boards exchange messages; a made-up password opens neither door; and the config file itself
+has the required lines (every door refuses anonymous logins, nothing unencrypted faces the internet, the
+certificate door is the only door open to devices and has no password file).
 
 If neither Docker nor a local `mosquitto` exists, these tests are skipped.
 
@@ -81,7 +79,7 @@ If neither Docker nor a local `mosquitto` exists, these tests are skipped.
 Do this once on staging, in order. Nothing here touches production.
 
 1. **New staging CAs (your Mac).** The old single-root staging CAs are replaced by the two-tree layout (docs/PKI.md section 3). Move the old folder aside, do not delete it: `mv ~/vigilx-pki/staging ~/vigilx-pki/staging-old-single-root`. Create both roots and both issuing CAs, then `make_trust_bundle.py --env staging --tree operating`. Use a different passphrase for each of the four keys.
-2. **Open the port.** AWS security group: add TCP **8894** from anywhere (like 8884).
+2. **Open the port.** AWS security group: add TCP **8894** from anywhere. (If port 8884, the old shared-password port, is still open, close it after step 1.7's rollout.)
 3. **On the server**, as root, in this order, with a backup first:
    1. copy the current files: `cp -a /etc/mosquitto-staging /root/mosquitto-staging.before-1.5` and `cp -a /etc/vigilx-staging/backend.env /root/backend.env.before-1.5`;
    2. put `operating-trust.pem` (public) on the server, the two ACL files and the new `mosquitto.conf` from the repo into `/etc/mosquitto-staging/`;
@@ -99,12 +97,11 @@ The exact commands, with a check after each, are given when you run this step.
 
 Use the six-step release in `docs/WORKFLOW.md` section 4 plus the broker change:
 backup of `/etc/mosquitto/` and `backend.env`; build the production trust file from the **production** operating tree (created at the key ceremony, plan 5.5); apply `deploy/production/mosquitto-vigilx.conf`; open TCP 8893.
-Because customers' prototype boards use the legacy door, switch the backend's login in two stages so nothing drops:
-first keep the old user valid on door 1 next to `vigilx_backend`, move the backend over and verify, then remove the old user from door 1.
+Production's current broker still has the old shared-password door (8883) until this release. At the release, the backend moves to its own `vigilx_backend` login on door 1, the old door is removed, and any prototype board that still uses the shared password stops working. Plan for that: every board that must keep working needs a certificate first (steps 1.4 and 1.10).
 
 ## 7. Rolling back
 
-Restore the copies from the backup (`mosquitto.conf`, the password file, `backend.env`) and restart `mosquitto-staging` and then `vigilx-staging`. The legacy door never changed, so prototype boards are not affected either way. To undo only step 1.6a, see `docs/REVOCATION.md` section 10.
+Restore the copies from the backup (`mosquitto.conf`, the password file, `backend.env`) and restart `mosquitto-staging` and then `vigilx-staging`. To undo only step 1.6a, see `docs/REVOCATION.md` section 10.
 
 ## 8. Troubleshooting
 

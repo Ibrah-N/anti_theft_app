@@ -1,5 +1,7 @@
 # vigilX — Production Server Setup & Operations
 
+> **Old design.** This runbook builds the broker with a shared device password on port 8883. That door is **removed** from staging (step 1.7) and from the production template (`deploy/production/mosquitto-vigilx.conf`). The production rebuild will use the certificate door only (`docs/BROKER.md`, plan items 5.5 and 5.6). Read this file as a record of how production works **today**.
+
 > Single source of truth for the vigilX backend server: what runs where, how every piece was set up,
 > where every credential lives and how to recreate it, and how to operate / rebuild the box.
 >

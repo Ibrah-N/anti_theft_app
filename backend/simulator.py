@@ -1,6 +1,10 @@
 # simulator.py
 # Run with: python3 simulator.py
 # Simulates ESP32 publishing sensor, GPS, and status data to Mosquitto broker
+#
+# NOT WORKING since step 1.7: it logs in with the old shared password on the old door, which
+# no longer exists on staging, and its board is not in the registry. Step 1.9 replaces it with a
+# simulator that behaves as a real device (certificate, registered serial). See docs/REGISTRY-GATE.md.
 
 import asyncio
 import base64

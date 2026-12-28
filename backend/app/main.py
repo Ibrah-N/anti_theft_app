@@ -5,8 +5,9 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 import firebase_admin
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from firebase_admin import credentials
 
 from app import models  # noqa: F401  (registers every model with SQLAlchemy before first use)
@@ -18,7 +19,7 @@ from app.core.startup_checks import run_startup_checks
 
 # Import routers
 from app.routes import admin, alerts, auth, crl, device, factory, gps, vehicle, ws
-from app.services import mqtt_handlers
+from app.services import board_gate, mqtt_handlers
 from app.services.media_cleanup import start_cleanup_thread
 from app.services.mqtt_handlers import handle_mqtt_message
 from app.services.mqtt_service import mqtt_service
@@ -90,7 +91,14 @@ app.add_middleware(
 # Added after CORS so it is the outermost layer: the request ID covers everything.
 app.add_middleware(RequestContextMiddleware)
 
+
 # ── Routers ───────────────────────────────────────────────────────────────────
+@app.exception_handler(board_gate.BoardNotAllowed)
+async def _board_not_allowed(_request: Request, _exc: board_gate.BoardNotAllowed):
+    """A command for a board that is blocked, retired or unknown: say so, send nothing."""
+    return JSONResponse(status_code=409, content={"detail": "This device is not available"})
+
+
 app.include_router(auth.router, prefix="/api/auth", tags=["Auth"])
 app.include_router(vehicle.router, prefix="/api/vehicle", tags=["Vehicle"])
 app.include_router(alerts.router, prefix="/api/alerts", tags=["Alerts"])

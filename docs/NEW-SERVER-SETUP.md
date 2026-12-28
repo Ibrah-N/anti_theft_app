@@ -1,5 +1,7 @@
 # vigilX: Build a new production server from scratch (and move to it)
 
+> **Old design.** This runbook builds the broker with a shared device password on port 8883. That door is **removed** from staging (step 1.7) and from the production template (`deploy/production/mosquitto-vigilx.conf`). The production rebuild will use the certificate door only (`docs/BROKER.md`, plan items 5.5 and 5.6). Read this file as a record of how production works **today**.
+
 > Use this when you move vigilX to a **new machine or a new provider** with a different size. It
 > reflects the system as it is after Phase 0 (hash-locked packages, `ENVIRONMENT`, startup checks,
 > Sentry). `docs/server-setup.md` is the history of the first AWS build; this file is the one to

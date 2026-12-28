@@ -14,6 +14,7 @@ import pytest
 
 from app.core.config import settings
 from app.services.mqtt_service import MQTTService
+from tests.conftest import register_allowed_board
 
 TIMEOUT_S = 5.0
 
@@ -53,9 +54,12 @@ def backend_mqtt(monkeypatch):
 
 
 @pytest.fixture
-def fake_device():
-    """A plain MQTT client playing the device's role."""
+def fake_device(db):
+    """A plain MQTT client playing the device's role (a released board in the registry,
+    because since step 1.7 the backend sends commands only to boards the registry allows)."""
     device_id = f"BROKER-TEST-{uuid.uuid4().hex[:8]}"
+    register_allowed_board(db, device_id)
+    db.commit()
     client = paho.Client(paho.CallbackAPIVersion.VERSION2, client_id=device_id)
     inbox: queue.Queue = queue.Queue()
     subscribed = queue.Queue()

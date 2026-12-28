@@ -49,8 +49,8 @@ A board is listed when **all** of these are true, read straight from the registr
 | that certificate has **not expired** | the broker also checks expiry itself |
 
 Each listed board gets exactly one rule: read and write `sg/<its serial>/#`. There is no wildcard
-rule. Everyone else, including the backend's own door and the old prototype door, is unaffected:
-those two doors do not use this file.
+rule. Everyone else, including the backend's own door, is unaffected:
+that door does not use this file.
 
 ---
 

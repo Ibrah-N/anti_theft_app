@@ -8,7 +8,7 @@ You deploy to it first, run the smoke test, and only then trust a change enough 
 | URL | `vigilx.duckdns.org` | `vigilx-staging.duckdns.org` |
 | Backend port | 8000 | 8001 (localhost only) |
 | Database | `smartguard` | `vigilx_staging` (own user `vigilx_stg`) |
-| MQTT broker | 1883 / 8883 | 1884 / 8884 (own broker, own password) |
+| MQTT broker | 1883 / 8883 (still the old shared-password design) | 1884 backend (this machine only) / 8894 devices with a certificate (own broker) |
 | Runs as | root | `vigilx-stg` (no shell, limited memory) |
 | Push notifications | on | **off** (`PUSH_ENABLED=False`) |
 | Secrets | its own | **different** ones. Never reuse. |
@@ -33,7 +33,7 @@ If anything goes badly wrong, you can restore from this.
 ## 2. DuckDNS name and AWS firewall
 
 1. Log in at https://www.duckdns.org -> add the subdomain **vigilx-staging** -> set its IP to `16.178.147.129` -> *update ip*.
-2. AWS Console -> EC2 -> Security Groups -> your server's group -> Inbound rules -> add **Custom TCP, port 8884, source 0.0.0.0/0** (staging's MQTT-over-TLS).
+2. AWS Console -> EC2 -> Security Groups -> your server's group -> Inbound rules -> add **Custom TCP, port 8894, source 0.0.0.0/0** (staging's MQTT-over-TLS for boards with a certificate; the old port 8884 is no longer used since step 1.7).
 3. On the server, make the existing DuckDNS cron job update both names:
 
 ```bash
@@ -177,9 +177,9 @@ systemctl is-active nginx
 
 ## 9. Staging Mosquitto broker
 
-> **Since step 1.5** the broker config has three doors and needs more files than the commands below
+> **Since steps 1.5 and 1.7** the broker config has two doors (the backend's and the certificate door; the old shared-password door on 8884 is gone) and needs more files than the commands below
 > create (`passwd-backend`, `acl-backend`, `acl-devices`, `operating-trust.pem`) and the backend uses its
-> own login `vigilx_backend`. The commands in this section build the broker as it was **before** 1.5.
+> own login `vigilx_backend`. The commands in this section build the broker as it was **before** 1.5 and are kept only as history.
 > To set up or update the broker today, follow `docs/BROKER.md` section 5.
 
 ```bash

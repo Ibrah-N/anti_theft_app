@@ -14,6 +14,18 @@ WHAT IT DOES
   was signed but never recorded in the registry never gets in. Each listed board may use only
   its own topics: sg/<serial>/#.
 
+SECOND LOCK (step 1.6b, optional: --crl and --trust)
+  The same run also installs the broker's signed revocation list (CRL). The list is signed on the
+  provisioning computer with the Operating CA key; this program only CHECKS it (with the shared
+  code in pki/crl.py) and copies it to the file the broker reads. The broker then turns a revoked
+  certificate away at the handshake, even if this allow-list were ever wrong.
+  * A list is installed only if it verifies: our CA's signature, not expired, not future-dated,
+    and not older than the one already installed.
+  * Every issuing CA in the trust file must have a valid list, or nothing is switched (the old
+    file stays) and the run fails loudly. A broker with an expired list refuses EVERY board, so
+    we warn at 45 days left and shout at 14.
+  * A problem with the list never stops the allow-list part from updating.
+
 WHAT IT NEVER DOES
   * It holds no CA key and cannot make a certificate. It only READS two tables.
   * It writes one file and sends the broker one signal. Nothing else.
@@ -34,6 +46,7 @@ docs/REVOCATION.md for the install steps.
 import argparse
 import fcntl
 import hashlib
+import importlib.util
 import json
 import os
 import pwd
@@ -42,8 +55,10 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from types import ModuleType
 
 SERIAL_PATTERNS = {
     "staging": re.compile(r"^STG-\d{6}$"),
@@ -73,6 +88,18 @@ ORDER BY d.serial
 
 # Mass-lockout guard: once at least this many boards are listed, a new list smaller than
 # SHRINK_FRACTION of the old one is refused unless --allow-shrink is given.
+# Newest list per issuing CA. Read-only; one table (step 1.6b).
+CRL_SQL = """
+SELECT DISTINCT ON (issuer_fingerprint) pem
+FROM crl_publications
+ORDER BY issuer_fingerprint, crl_number DESC
+"""
+
+# Days left on the shortest-lived installed list: warn below WARN, error below ERROR.
+CRL_WARN_DAYS = 45
+CRL_ERROR_DAYS = 14
+_CRL_BEGIN = "-----BEGIN X509 CRL-----"
+
 GUARD_MIN_BOARDS = 10
 SHRINK_FRACTION = 0.5
 
@@ -168,6 +195,121 @@ def _write_state(path: Path, state: dict[str, str]) -> None:
     write_atomic(path, json.dumps(state, sort_keys=True) + "\n", owner=None)
 
 
+# ── the signed revocation list (step 1.6b) ───────────────────────────────────
+def load_crl_library() -> ModuleType:
+    """The shared checker. Installed next to this script on servers; in the repo it is ../pki."""
+    here = Path(__file__).resolve()
+    for candidate in (
+        here.with_name("vigilx_pki_crl.py"),
+        here.parents[1] / "pki" / "crl.py",
+    ):
+        if candidate.is_file():
+            spec = importlib.util.spec_from_file_location("vigilx_pki_crl", candidate)
+            if spec is None or spec.loader is None:
+                continue
+            module = importlib.util.module_from_spec(spec)
+            sys.modules["vigilx_pki_crl"] = module  # dataclasses need the module to be registered
+            spec.loader.exec_module(module)
+            return module
+    raise SyncError("the CRL checker (vigilx_pki_crl.py) is not installed next to this program")
+
+
+@dataclass
+class CrlJob:
+    fetch: Callable[[], list[str]]  # newest list per issuing CA, as PEM text
+    trust_path: Path  # operating-trust.pem: the CA certificates we accept
+    crl_path: Path  # the file the broker reads
+    library: ModuleType | None = None
+
+
+def _split_pem(text: str) -> list[str]:
+    return [_CRL_BEGIN + part for part in text.split(_CRL_BEGIN)[1:]]
+
+
+def _installed_numbers(lib: ModuleType, text: str) -> dict[bytes, int]:
+    """issuer name -> CRL number, for what is installed now. Unreadable parts are ignored."""
+    from cryptography import x509
+
+    found: dict[bytes, int] = {}
+    for block in _split_pem(text):
+        try:
+            parsed = x509.load_pem_x509_crl(block.encode())
+            number = parsed.extensions.get_extension_for_class(x509.CRLNumber).value.crl_number
+            found[parsed.issuer.public_bytes()] = number
+        except (ValueError, x509.ExtensionNotFound):
+            continue
+    return found
+
+
+def plan_crl(job: CrlJob, now: datetime) -> tuple[str, dict[str, str]]:
+    """The file we want, and facts about it. Raises SyncError if it cannot be made safely."""
+    from cryptography import x509
+
+    lib = job.library or load_crl_library()
+    try:
+        trust = job.trust_path.read_bytes()
+        issuing = lib.issuing_cas(lib.read_certificates(trust))
+    except (OSError, lib.CrlError) as exc:
+        raise SyncError(f"cannot read the trust file {job.trust_path}: {exc}") from exc
+    if not issuing:
+        raise SyncError("the trust file holds no issuing CA")
+    try:
+        stored = job.fetch()
+    except Exception as exc:
+        raise SyncError(f"could not read the lists ({type(exc).__name__}): old file kept") from exc
+    try:
+        current = job.crl_path.read_text()
+    except OSError:
+        current = ""
+    installed = _installed_numbers(lib, current)
+
+    chosen: list[tuple[str, str, int, datetime]] = []  # subject, pem, number, next_update
+    for ca in issuing:
+        subject = ca.subject.rfc4514_string()
+        last_problem = "none has been published yet"
+        winner = None
+        for pem in stored:
+            try:
+                info = lib.verify_crl(pem.encode(), [ca], now=now)
+            except lib.CrlError as exc:
+                last_problem = str(exc)
+                continue
+            if winner is None or info.number > winner[1].number:
+                winner = (pem, info)
+        if winner is None:
+            raise SyncError(
+                f"no valid revocation list for {subject} ({last_problem}). "
+                "Run publish_crl.py on the provisioning computer. Old file kept."
+            )
+        pem, info = winner
+        key = x509.load_pem_x509_crl(pem.encode()).issuer.public_bytes()
+        if key in installed and info.number < installed[key]:
+            raise SyncError(
+                f"the newest list for {subject} (number {info.number}) is OLDER than the "
+                f"installed one ({installed[key]}). Refusing to go back. Old file kept."
+            )
+        chosen.append((subject, pem.strip() + "\n", info.number, info.next_update))
+
+    chosen.sort()
+    text = "# GENERATED by vigilx-acl-sync (signed revocation lists). DO NOT EDIT.\n" + "".join(
+        item[1] for item in chosen
+    )
+    earliest = min(item[3] for item in chosen)
+    days_left = (earliest - now).total_seconds() / 86400
+    facts = {
+        "crl_numbers": ",".join(str(item[2]) for item in chosen),
+        "crl_next_update": earliest.isoformat(),
+        "crl_days_left": f"{days_left:.1f}",
+    }
+    return text, facts
+
+
+def _crl_level(days_left: float) -> str:
+    if days_left < CRL_ERROR_DAYS:
+        return "error"
+    return "warn" if days_left < CRL_WARN_DAYS else "ok"
+
+
 # ── one run ──────────────────────────────────────────────────────────────────
 def run_sync(
     fetch: Callable[[], list[str]],
@@ -181,6 +323,7 @@ def run_sync(
     dry_run: bool = False,
     log: Callable[[str], None] = print,
     now: datetime | None = None,
+    crl: CrlJob | None = None,
 ) -> str:
     """Bring the file up to date. Returns 'unchanged', 'updated' or 'dry-run'."""
     now = now or datetime.now(UTC)
@@ -212,6 +355,15 @@ def run_sync(
             f"acl-sync (dry run): {len(old)} boards listed now, {len(new)} would be listed; "
             f"add {sorted(new - old)[:20]} remove {sorted(old - new)[:20]}"
         )
+        if crl is not None:
+            try:
+                _, facts = plan_crl(crl, now)
+                log(
+                    f"acl-sync (dry run): revocation lists OK, numbers {facts['crl_numbers']}, "
+                    f"{facts['crl_days_left']} days left"
+                )
+            except SyncError as exc:
+                log(f"acl-sync (dry run): revocation list problem: {exc}")
         return "dry-run"
 
     if changed:
@@ -219,7 +371,39 @@ def run_sync(
         write_atomic(acl_path, desired, owner=owner)
         log(f"acl-sync: updated, {len(good)} boards listed (was {count_boards(current)})")
 
-    need_reload = changed or state.get("reloaded_sha256") != _digest(desired)
+    # The signed list is handled apart: a problem here must not stop the allow-list above.
+    crl_error: SyncError | None = None
+    crl_changed = False
+    if crl is not None:
+        try:
+            crl_text, facts = plan_crl(crl, now)
+            try:
+                crl_now = crl.crl_path.read_text()
+            except OSError:
+                crl_now = ""
+            if crl_now != crl_text:
+                write_atomic(crl.crl_path, crl_text, owner=owner)
+                crl_changed = True
+                log(f"acl-sync: revocation list updated (numbers {facts['crl_numbers']})")
+            state.update(facts)
+            level = _crl_level(float(facts["crl_days_left"]))
+            if level != "ok" and state.get("crl_level") != level:
+                log(
+                    f"acl-sync: {'ERROR' if level == 'error' else 'WARNING'} the revocation list "
+                    f"has {facts['crl_days_left']} days left: run publish_crl.py now"
+                )
+            state["crl_level"] = level
+        except SyncError as exc:
+            crl_error = exc
+
+    # One signal covers both files. Compare against what is on disk, not what we hoped to write.
+    installed = desired
+    if crl is not None:
+        try:
+            installed += crl.crl_path.read_text()
+        except OSError:
+            pass
+    need_reload = changed or crl_changed or state.get("reloaded_sha256") != _digest(installed)
     if need_reload and reload is not None:
         try:
             reload()
@@ -228,12 +412,14 @@ def run_sync(
                 f"the file is updated but the broker could not be told ({exc}); "
                 "the next run will try again"
             ) from exc
-        state["reloaded_sha256"] = _digest(desired)
+        state["reloaded_sha256"] = _digest(installed)
     state["ok_at"] = now.isoformat()
     state["boards"] = str(len(good))
     state["skipped"] = skipped_note
     _write_state(state_path, state)
-    return "updated" if changed else "unchanged"
+    if crl_error is not None:
+        raise crl_error
+    return "updated" if changed or crl_changed else "unchanged"
 
 
 # ── real-world plumbing ──────────────────────────────────────────────────────
@@ -253,9 +439,28 @@ def fetch_from_database(url: str) -> list[str]:
         connection.close()
 
 
+def fetch_crls_from_database(url: str) -> list[str]:
+    import psycopg2
+
+    connection = psycopg2.connect(
+        url,
+        connect_timeout=5,
+        options="-c default_transaction_read_only=on -c statement_timeout=10000",
+    )
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(CRL_SQL)
+            return [row[0] for row in cursor.fetchall()]
+    finally:
+        connection.close()
+
+
 def reload_broker(unit: str) -> None:
     subprocess.run(
-        ["systemctl", "kill", "--signal=HUP", unit], check=True, timeout=30, capture_output=True
+        ["systemctl", "kill", "--signal=HUP", unit],
+        check=True,
+        timeout=30,
+        capture_output=True,
     )
 
 
@@ -267,6 +472,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--acl", required=True, type=Path, help="the file the broker reads")
     parser.add_argument("--state", required=True, type=Path, help="small bookkeeping file")
     parser.add_argument("--unit", help="the broker's systemd unit, e.g. mosquitto-staging")
+    parser.add_argument("--crl", type=Path, help="the revocation list file the broker reads")
+    parser.add_argument("--trust", type=Path, help="operating-trust.pem (needed with --crl)")
     parser.add_argument("--no-reload", action="store_true", help="do not signal the broker")
     parser.add_argument("--owner", default="mosquitto", help="who owns the ACL file")
     parser.add_argument("--allow-shrink", action="store_true", help="allow a much smaller list")
@@ -275,11 +482,16 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
+    if bool(args.crl) != bool(args.trust):
+        parser.error("--crl and --trust go together")
     if not args.no_reload and not args.dry_run and not args.unit:
         parser.error("give --unit (or --no-reload)")
     url = os.environ.get("ACL_SYNC_DATABASE_URL", "")
     if not url.startswith(("postgresql://", "postgres://")):
-        print("acl-sync: ACL_SYNC_DATABASE_URL is not set (postgresql://...)", file=sys.stderr)
+        print(
+            "acl-sync: ACL_SYNC_DATABASE_URL is not set (postgresql://...)",
+            file=sys.stderr,
+        )
         return 1
 
     args.state.parent.mkdir(parents=True, exist_ok=True)
@@ -301,6 +513,9 @@ def main(argv: list[str] | None = None) -> int:
             owner=args.owner,
             allow_shrink=args.allow_shrink,
             dry_run=args.dry_run,
+            crl=CrlJob(lambda: fetch_crls_from_database(url), args.trust, args.crl)
+            if args.crl
+            else None,
         )
     except Refused as exc:
         print(f"acl-sync: REFUSED: {exc}", file=sys.stderr)

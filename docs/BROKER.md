@@ -52,6 +52,7 @@ On the staging server (`/etc/mosquitto-staging/`):
 | `passwd-backend` | **yes** | the backend's password (hashed) |
 | `passwd` | **yes** | the old shared device password (hashed), unchanged |
 | `acl-backend` | no | copy of the repo file |
+| `crl.pem` | no | **generated** by `vigilx-acl-sync` (step 1.6b) from lists signed on the provisioning computer. Do not edit by hand |
 | `acl-devices` | no | **generated** every 15 seconds by `vigilx-acl-sync` (step 1.6a). Do not edit by hand |
 | `operating-trust.pem` | no | public: operating root + operating CA(s). Made on your Mac with `make_trust_bundle.py` |
 | `certs/*.pem` | privkey: **yes** | the Let's Encrypt server certificate, unchanged |
@@ -60,7 +61,7 @@ The server never holds a CA private key.
 
 ## 3. What this step does not do
 
-* **Revocation is step 1.6.** Since **1.6a** a stolen, retired or revoked board is dropped from the broker's guest list within about half a minute and gets nothing (`docs/REVOCATION.md`). The signed revocation list that refuses its *connection* too is **1.6b** (the list must be signed by the operating CA key, and the server must not hold that key).
+* **Revocation is step 1.6.** Since **1.6a** a stolen, retired or revoked board is dropped from the broker's guest list within about half a minute and gets nothing (`docs/REVOCATION.md`). Since **1.6b** a signed revocation list (`crl.pem`, signed on the provisioning computer) also refuses a revoked certificate's *connection* at the handshake (`docs/REVOCATION-CRL.md`). Add `crlfile` only after `crl.pem` exists: the broker will not start without it.
 * **No backend status check yet.** Step 1.7 makes the backend ignore devices that are not `active`.
 * The topic names must equal the certificate name. New boards use `sg/<serial>/...`. Existing prototypes keep their old names on the legacy door.
 

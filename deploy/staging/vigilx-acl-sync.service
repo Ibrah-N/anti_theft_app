@@ -3,7 +3,7 @@
 # device registry. Started every 15 seconds by vigilx-acl-sync.timer. Step 1.6a, docs/REVOCATION.md.
 #
 # It runs as root only because it must hand the file to the broker's user and signal the broker.
-# It holds no CA key and reads just two database tables, with a read-only database login whose
+# It holds no CA key and reads just three database tables (devices, device_certificates, crl_publications), with a read-only database login whose
 # address lives in /etc/vigilx-staging/acl-sync.env (root only, never in git).
 [Unit]
 Description=VigilX staging: sync the broker's device allow-list from the registry
@@ -13,10 +13,13 @@ After=postgresql.service mosquitto-staging.service
 Type=oneshot
 EnvironmentFile=/etc/vigilx-staging/acl-sync.env
 # -I: ignore every environment variable and folder that could slip in other code.
-# The script is a root-owned copy in /usr/local/sbin, NOT the repository (which another user can write).
+# The script and its CRL checker (vigilx_pki_crl.py) are root-owned copies in /usr/local/sbin, NOT the
+# repository (which another user can write).
 ExecStart=/opt/vigilx-staging/venv/bin/python -I /usr/local/sbin/vigilx-acl-sync \
     --env staging \
     --acl /etc/mosquitto-staging/acl-devices \
+    --crl /etc/mosquitto-staging/crl.pem \
+    --trust /etc/mosquitto-staging/operating-trust.pem \
     --state /var/lib/vigilx-acl-sync/staging.json \
     --unit mosquitto-staging
 StateDirectory=vigilx-acl-sync

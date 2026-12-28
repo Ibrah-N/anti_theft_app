@@ -110,6 +110,22 @@ class Registry:
         )
         self._expect(status, payload, {200, 201})
 
+    # ── revocation lists (step 1.6b) ─────────────────────────────────────────
+    def revoked_certificates(self) -> dict[str, Any]:
+        status, payload = self._call("GET", "/api/crl/revoked", None, self._token)
+        self._expect(status, payload, {200})
+        return payload
+
+    def crl_status(self) -> dict[str, Any]:
+        status, payload = self._call("GET", "/api/crl/status", None, self._token)
+        self._expect(status, payload, {200})
+        return payload
+
+    def upload_crl(self, pem: str) -> dict[str, Any]:
+        status, payload = self._call("POST", "/api/crl", {"pem": pem}, self._token)
+        self._expect(status, payload, {200})
+        return payload
+
     def _expect(self, status: int, payload: Any, ok: set[int]) -> None:
         if status in ok:
             return

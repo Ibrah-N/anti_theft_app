@@ -17,7 +17,7 @@ from app.core.middleware import RequestContextMiddleware
 from app.core.startup_checks import run_startup_checks
 
 # Import routers
-from app.routes import admin, alerts, auth, device, factory, gps, vehicle, ws
+from app.routes import admin, alerts, auth, crl, device, factory, gps, vehicle, ws
 from app.services import mqtt_handlers
 from app.services.media_cleanup import start_cleanup_thread
 from app.services.mqtt_handlers import handle_mqtt_message
@@ -98,6 +98,7 @@ app.include_router(gps.router, prefix="/api/gps", tags=["GPS"])
 app.include_router(device.router, prefix="/api/device", tags=["Device"])
 app.include_router(factory.router, prefix="/api/factory", tags=["Factory"])
 app.include_router(admin.router, prefix="/api/admin", tags=["Admin"])
+app.include_router(crl.router, prefix="/api/crl", tags=["Revocation"])
 app.include_router(ws.router, tags=["WebSocket"])
 
 

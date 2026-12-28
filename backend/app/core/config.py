@@ -35,6 +35,11 @@ class Settings(BaseSettings):
     # Admin and factory accounts get short tokens and no refresh token: a stolen one dies quickly.
     PRIVILEGED_TOKEN_MINUTES: int = Field(default=15, gt=0, le=60)
 
+    # DEVICE CERTIFICATES (step 1.6b): the public file listing the operating root and issuing CA(s),
+    # the same file the broker trusts. The server uses it ONLY to check a revocation list before
+    # storing it (it holds no CA key and cannot sign). Empty = revocation lists are switched off.
+    OPERATING_TRUST_FILE: str = ""
+
     # LOGIN THROTTLING: failed logins counted over a sliding window (see services/login_throttle.py)
     LOGIN_THROTTLE_WINDOW_MINUTES: int = Field(default=15, gt=0, le=1440)
     LOGIN_LIMIT_PER_ACCOUNT_AND_IP: int = Field(default=5, gt=0)

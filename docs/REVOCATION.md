@@ -3,7 +3,7 @@
 How vigilX stops a board from using the broker within seconds, **without any secret key on the
 server**. This is the first of two layers (the second, a signed revocation list, is step 1.6b).
 
-**Status:** built in step 1.6a. Staging first; production at its release (section 9).
+**Status:** built in step 1.6a; the signed list that refuses new connections is `docs/REVOCATION-CRL.md` (1.6b). Staging first; production at its release (section 9).
 
 ---
 
@@ -209,7 +209,7 @@ own topics). The registry and the admin endpoints are harmless to leave in place
 
 ## 11. What this step does not do
 
-* **A blocked board can still open a connection.** The broker cannot tell at connection time; it just gives it nothing. Step 1.6b adds the signed revocation list that refuses new connections too.
+* **A blocked board can still open a connection.** The broker cannot tell at connection time; it just gives it nothing. Step 1.6b (`docs/REVOCATION-CRL.md`) adds the signed revocation list that refuses new connections too.
 * **No backend check.** The backend still trusts anything that arrives on a topic it listens to. Step 1.7 makes it ignore boards that are not allowed.
 * **No device HTTP API or enrollment checks yet.** Steps 1.8 and 1.10 read the same registry.
 * **No customer-facing "report stolen" button.** That is Phase 2: today only an administrator can block a board.

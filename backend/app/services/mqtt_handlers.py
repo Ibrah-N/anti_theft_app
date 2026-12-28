@@ -12,7 +12,7 @@ from app.models.alert import Alert, AlertCategory, AlertSeverity
 from app.models.device_token import DeviceToken
 from app.models.gps_reading import GPSReading
 from app.models.vehicle import Vehicle
-from app.services import camera_state, webrtc_signaling
+from app.services import board_gate, camera_state, webrtc_signaling
 from app.services.websocket_service import ws_manager
 
 logger = logging.getLogger(__name__)
@@ -68,6 +68,14 @@ def handle_mqtt_message(msg_type: str, device_id: str, data: dict):
     """
     db = SessionLocal()
     try:
+        # Step 1.7: before anything else, is this board allowed to talk to us at all? A board
+        # that is stolen, retired, revoked, still in the factory or not in the registry gets no
+        # database write, no app update and no push notification.
+        verdict = board_gate.gate.check(db, device_id)
+        if not verdict.allowed:
+            board_gate.gate.log_blocked(device_id, verdict, f"a {msg_type!r} message")
+            return
+
         vehicle = db.query(Vehicle).filter(Vehicle.device_id == device_id).first()
 
         if not vehicle:

@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 import paho.mqtt.client as mqtt
 
 from app.core.config import settings
+from app.services import board_gate
 
 logger = logging.getLogger(__name__)
 
@@ -248,7 +249,8 @@ class MQTTService:
     # ── Publish commands ───────────────────────────────────────────────────────
     def publish_engine_command(self, device_id: str, state: bool):
         payload = json.dumps({"state": state, "ts": self._ts()})
-        self.client.publish(
+        self._send(
+            device_id,
             topic_cmd_engine(device_id),
             payload,
             qos=1,  # QoS 1 = at least once delivery
@@ -258,7 +260,8 @@ class MQTTService:
 
     def publish_fuel_command(self, device_id: str, state: bool):
         payload = json.dumps({"state": state, "ts": self._ts()})
-        self.client.publish(
+        self._send(
+            device_id,
             topic_cmd_fuel(device_id),
             payload,
             qos=1,
@@ -268,7 +271,8 @@ class MQTTService:
 
     def publish_lock_command(self, device_id: str, state: bool):
         payload = json.dumps({"state": state, "ts": self._ts()})
-        self.client.publish(
+        self._send(
+            device_id,
             topic_cmd_lock(device_id),
             payload,
             qos=1,
@@ -279,7 +283,8 @@ class MQTTService:
     def publish_mirror_command(self, device_id: str, position: str, state: bool):
         # position: "fl" | "fr" | "rl" | "rr" — state True = fold
         payload = json.dumps({"state": state, "ts": self._ts()})
-        self.client.publish(
+        self._send(
+            device_id,
             topic_cmd_mirror(device_id, position),
             payload,
             qos=1,
@@ -289,7 +294,8 @@ class MQTTService:
 
     def publish_start_command(self, device_id: str, state: bool):
         payload = json.dumps({"state": state, "ts": self._ts()})
-        self.client.publish(
+        self._send(
+            device_id,
             topic_cmd_start(device_id),
             payload,
             qos=1,
@@ -299,7 +305,8 @@ class MQTTService:
 
     def publish_ac_command(self, device_id: str, state: bool):
         payload = json.dumps({"state": state, "ts": self._ts()})
-        self.client.publish(
+        self._send(
+            device_id,
             topic_cmd_ac(device_id),
             payload,
             qos=1,
@@ -309,7 +316,8 @@ class MQTTService:
 
     def publish_arm_command(self, device_id: str, state: bool):
         payload = json.dumps({"state": state, "ts": self._ts()})
-        self.client.publish(
+        self._send(
+            device_id,
             topic_cmd_arm(device_id),
             payload,
             qos=1,
@@ -331,7 +339,8 @@ class MQTTService:
                 "ts": self._ts(),
             }
         )
-        self.client.publish(
+        self._send(
+            device_id,
             topic_cmd_camera_start(device_id),
             payload,
             qos=1,
@@ -341,7 +350,8 @@ class MQTTService:
 
     def publish_camera_stop_command(self, device_id: str, call_id: str):
         payload = json.dumps({"call_id": call_id, "ts": self._ts()})
-        self.client.publish(
+        self._send(
+            device_id,
             topic_cmd_camera_stop(device_id),
             payload,
             qos=1,
@@ -351,7 +361,8 @@ class MQTTService:
 
     def publish_webrtc_answer(self, device_id: str, sdp: str, call_id: str):
         payload = json.dumps({"sdp": sdp, "call_id": call_id, "ts": self._ts()})
-        self.client.publish(
+        self._send(
+            device_id,
             topic_cmd_webrtc_answer(device_id),
             payload,
             qos=1,
@@ -361,7 +372,8 @@ class MQTTService:
 
     def publish_webrtc_ice(self, device_id: str, candidate: dict, call_id: str):
         payload = json.dumps({**candidate, "call_id": call_id, "ts": self._ts()})
-        self.client.publish(
+        self._send(
+            device_id,
             topic_cmd_webrtc_ice(device_id),
             payload,
             qos=1,
@@ -375,12 +387,24 @@ class MQTTService:
             return
 
         payload = json.dumps({"cmd": "gps_request", "ts": self._ts()})
-        result = self.client.publish(
+        result = self._send(
+            device_id,
             f"sg/{device_id}/cmd/gps_request",
             payload,
             qos=1,
         )
         logger.info(f"Published GPS request → {device_id} " f"(rc={result.rc} mid={result.mid})")
+
+    def _send(self, device_id: str, topic: str, payload, **options):
+        """Every command to a board goes through here, so a blocked board never receives one."""
+        from app.core.database import SessionLocal
+
+        db = SessionLocal()
+        try:
+            board_gate.require_allowed(db, device_id)
+        finally:
+            db.close()
+        return self.client.publish(topic, payload, **options)
 
     @staticmethod
     def _ts() -> str:

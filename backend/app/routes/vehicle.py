@@ -14,12 +14,11 @@ from app.core.database import get_db
 from app.core.dependencies import get_current_user, get_current_vehicle
 from app.models.audit_event import ActorType
 from app.models.camera_media import CameraMedia, CameraMediaType
-from app.models.device import Device, DeviceStatus
 from app.models.user import User
 from app.models.vehicle import Vehicle
 from app.schemas.camera_media import CameraMediaListResponse, CameraMediaResponse
 from app.schemas.vehicle import CommandPayload, VehicleRegister, VehicleResponse
-from app.services import camera_state, turn_credentials, webrtc_signaling
+from app.services import board_gate, camera_state, turn_credentials, webrtc_signaling
 from app.services.audit import record_audit
 from app.services.mqtt_service import mqtt_service
 
@@ -39,6 +38,13 @@ def register_vehicle(
     if existing:
         raise HTTPException(status_code=400, detail="Device ID already registered")
 
+    # Step 1.7: a vehicle can only be attached to a board the factory has registered and
+    # released. Anyone could once type any id and get a registry row; no longer. (The claim
+    # code that proves ownership of the box arrives with the claim flow, step 2.5.)
+    # The same answer for "no such board" and "board not available": nothing is revealed.
+    if not board_gate.lookup(db, payload.device_id).allowed:
+        raise HTTPException(status_code=404, detail="Unknown device")
+
     vehicle = Vehicle(
         owner_id=user.id,
         name=payload.name,
@@ -48,17 +54,6 @@ def register_vehicle(
     db.add(vehicle)
     db.flush()  # assigns vehicle.id; nothing is saved until the commit below
 
-    # Keep the device registry complete: every vehicle's device has a registry row.
-    # (This endpoint is replaced by the claim flow in step 2.5.)
-    device = db.query(Device).filter(Device.serial == payload.device_id).first()
-    if device is None:
-        db.add(
-            Device(
-                serial=payload.device_id,
-                hardware_revision="prototype",
-                status=DeviceStatus.ACTIVE.value,
-            )
-        )
     record_audit(
         db,
         action="vehicle.registered",

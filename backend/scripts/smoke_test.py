@@ -3,8 +3,8 @@
 
     python scripts/smoke_test.py https://vigilx-staging.duckdns.org --expect-env staging --require-mqtt
 
-It walks through what a real user does (register, log in, use the token, open the live
-WebSocket) and prints PASS or FAIL for each step. Exit code 0 = all good, 1 = something failed.
+It walks through what a real user does (register, log in, use the token, try an unknown
+board, open the live WebSocket) and prints PASS or FAIL for each step. Exit code 0 = all good, 1 = something failed.
 
 Safety rules built in:
   * --expect-env is mandatory. The first thing it does is read /health. If the server says it
@@ -123,27 +123,19 @@ def run_smoke(
         assert r.json().get("access_token"), "no new access token"
         return "new access token issued"
 
-    def vehicle() -> str:
+    def unknown_board_is_refused() -> str:
+        # Since step 1.7 a vehicle can only be attached to a board the factory registered and
+        # released, so a made-up id must be refused and must leave nothing behind.
         device_id = f"smoke-{secrets.token_hex(4)}"
         r = client.post(
             "/api/vehicle/register",
             headers=auth,
             json={"name": "Smoke car", "reg_number": device_id.upper(), "device_id": device_id},
         )
-        assert r.status_code == 201, f"vehicle register returned {r.status_code}: {r.text[:200]}"
+        assert r.status_code == 404, f"an unknown board got {r.status_code}, expected 404"
         r = client.get("/api/vehicle/status", headers=auth)
-        assert r.status_code == 200, f"vehicle status returned {r.status_code}"
-        assert r.json().get("device_id") == device_id, "status shows a different vehicle"
-        return device_id
-
-    def ice_servers() -> str:
-        r = client.get("/api/vehicle/camera/ice-servers", headers=auth)
-        assert r.status_code == 200, f"ice-servers returned {r.status_code}"
-        servers = r.json().get("ice_servers") or []
-        turn = [s for s in servers if any(u.startswith("turn") for u in _urls(s))]
-        assert turn, "no TURN server in the response"
-        assert turn[0].get("username") and turn[0].get("credential"), "TURN login missing"
-        return f"{len(servers)} server entries"
+        assert r.status_code == 404, f"a vehicle exists after a refused register ({r.status_code})"
+        return "unknown board refused, nothing created"
 
     def websocket() -> str:
         assert ws_check is not None
@@ -163,18 +155,12 @@ def run_smoke(
         step("login", login, fatal=True)
         step("token accepted", me)
         step("refresh token", refresh)
-        step("register vehicle + status", vehicle)
-        step("TURN credentials", ice_servers)
+        step("unknown board refused", unknown_board_is_refused)
         if ws_check is not None:
             step("live WebSocket", websocket)
     except _Stop:
         pass
     return results
-
-
-def _urls(server: dict) -> list[str]:
-    urls = server.get("urls") or server.get("url") or []
-    return [urls] if isinstance(urls, str) else list(urls)
 
 
 def _real_ws_check(base_url: str) -> WsCheck:

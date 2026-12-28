@@ -46,10 +46,12 @@ os.environ.update(
 )
 
 import asyncio  # noqa: E402
+import hashlib  # noqa: E402
 import itertools  # noqa: E402
 import json  # noqa: E402
 from collections.abc import Callable, Iterator  # noqa: E402
 from dataclasses import dataclass, field  # noqa: E402
+from datetime import UTC, datetime, timedelta  # noqa: E402
 from typing import Any  # noqa: E402
 
 import pytest  # noqa: E402
@@ -76,11 +78,16 @@ from app.core import database  # noqa: E402
 from app.core.database import get_db  # noqa: E402
 from app.core.security import create_access_token, hash_password  # noqa: E402
 from app.main import app  # noqa: E402
-from app.models.device import Device, DeviceStatus  # noqa: E402
+from app.models.device import (  # noqa: E402
+    CertificatePurpose,
+    Device,
+    DeviceCertificate,
+    DeviceStatus,
+)
 from app.models.user import User  # noqa: E402
 from app.models.vehicle import Vehicle  # noqa: E402
 from app.routes import ws as ws_routes  # noqa: E402
-from app.services import clip_storage, media_cleanup, mqtt_handlers  # noqa: E402
+from app.services import board_gate, clip_storage, media_cleanup, mqtt_handlers  # noqa: E402
 from app.services.mqtt_service import mqtt_service  # noqa: E402
 
 # Modules that open their own sessions with `SessionLocal()` instead of using the
@@ -213,6 +220,32 @@ def make_user(db) -> Callable[..., User]:
     return make
 
 
+def register_allowed_board(db, serial: str, status: str = DeviceStatus.ACTIVE.value) -> Device:
+    """A board the backend will listen to: in the registry, released, with a live operating cert."""
+    device = Device(serial=serial, hardware_revision="A", status=status)
+    db.add(device)
+    db.flush()
+    now = datetime.now(UTC)
+    n = next(_unique)
+    db.add(
+        DeviceCertificate(
+            device_id=device.id,
+            purpose=CertificatePurpose.OPERATING.value,
+            cert_serial=f"{n:x}",
+            fingerprint_sha256=hashlib.sha256(f"{serial}-{n}".encode()).hexdigest(),
+            not_before=now - timedelta(days=1),
+            not_after=now + timedelta(days=300),
+        )
+    )
+    return device
+
+
+@pytest.fixture(autouse=True)
+def _fresh_board_gate() -> None:
+    """The backend remembers each board's answer for seconds; a test must never inherit one."""
+    board_gate.gate.invalidate()
+
+
 @pytest.fixture
 def make_vehicle(db) -> Callable[..., Vehicle]:
     def make(owner: User, **overrides: Any) -> Vehicle:
@@ -227,7 +260,7 @@ def make_vehicle(db) -> Callable[..., Vehicle]:
         vehicle = Vehicle(**values)
         db.add(vehicle)
         # Every vehicle's device is in the device registry too, as in the real app.
-        db.add(Device(serial=vehicle.device_id, status=DeviceStatus.ACTIVE.value))
+        register_allowed_board(db, vehicle.device_id)
         db.commit()
         db.refresh(vehicle)
         return vehicle

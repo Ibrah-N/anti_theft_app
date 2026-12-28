@@ -10,7 +10,7 @@ from app.models.audit_event import ActorType, AuditEvent
 from app.models.device import Device, DeviceCertificate, DeviceStatus
 from app.models.vehicle import Vehicle
 from app.services.audit import record_audit
-from tests.conftest import auth_headers_for
+from tests.conftest import auth_headers_for, register_allowed_board
 
 FINGERPRINT = "ab" * 32  # 64 lower-case hex characters
 
@@ -167,7 +167,7 @@ def test_audit_details_refuse_secret_looking_fields(db, field):
         record_audit(db, action="x", actor_type=ActorType.SYSTEM, details={field: "value"})
 
 
-# ── registering a vehicle keeps the registry complete ────────────────────────
+# ── attaching a vehicle to a board (step 1.7: only registered, released boards) ──
 def _register(client, user, device_id="REG-0001"):
     return client.post(
         "/api/vehicle/register",
@@ -176,13 +176,14 @@ def _register(client, user, device_id="REG-0001"):
     )
 
 
-def test_register_creates_device_and_audit_entry(client, db, user):
-    response = _register(client, user)
-    assert response.status_code == 201
+def test_register_attaches_a_vehicle_to_a_released_board_and_audits_it(client, db, user):
+    register_allowed_board(db, "REG-0001")
+    db.flush()
+    assert _register(client, user).status_code == 201
 
     device = db.query(Device).filter(Device.serial == "REG-0001").one()
     assert device.status == DeviceStatus.ACTIVE
-    assert device.hardware_revision == "prototype"
+    assert device.hardware_revision == "A"  # the registry row is the factory's, untouched
 
     vehicle = db.query(Vehicle).filter(Vehicle.device_id == "REG-0001").one()
     event = db.query(AuditEvent).filter(AuditEvent.action == "vehicle.registered").one()
@@ -193,18 +194,46 @@ def test_register_creates_device_and_audit_entry(client, db, user):
     assert event.details == {"vehicle_id": vehicle.id}
 
 
-def test_register_reuses_an_existing_registry_row(client, db, user):
-    db.add(Device(serial="REG-0002", status=DeviceStatus.UNCLAIMED.value))
+def test_register_leaves_the_boards_status_alone(client, db, user):
+    register_allowed_board(db, "REG-0002", status=DeviceStatus.UNCLAIMED.value)
     db.flush()
 
     assert _register(client, user, "REG-0002").status_code == 201
 
     devices = db.query(Device).filter(Device.serial == "REG-0002").all()
     assert len(devices) == 1
-    assert devices[0].status == DeviceStatus.UNCLAIMED  # status is not touched here
+    assert devices[0].status == DeviceStatus.UNCLAIMED  # claiming is a later step
+
+
+def test_a_made_up_board_is_refused_and_creates_nothing(client, db, user):
+    assert _register(client, user, "MADE-UP-1").status_code == 404
+
+    assert db.query(Device).filter(Device.serial == "MADE-UP-1").count() == 0
+    assert db.query(Vehicle).filter(Vehicle.device_id == "MADE-UP-1").count() == 0
+    assert db.query(AuditEvent).filter(AuditEvent.action == "vehicle.registered").count() == 0
+
+
+@pytest.mark.parametrize(
+    "status", [DeviceStatus.MANUFACTURED, DeviceStatus.STOLEN, DeviceStatus.RETIRED]
+)
+def test_a_board_that_may_not_talk_cannot_be_attached(client, db, user, status):
+    register_allowed_board(db, "REG-0005", status=status.value)
+    db.flush()
+    response = _register(client, user, "REG-0005")
+    assert response.status_code == 404
+    assert response.json() == {"detail": "Unknown device"}  # the same answer as "no such board"
+    assert db.query(Vehicle).filter(Vehicle.device_id == "REG-0005").count() == 0
+
+
+def test_a_board_without_a_live_certificate_cannot_be_attached(client, db, user):
+    db.add(Device(serial="REG-0006", status=DeviceStatus.ACTIVE.value))
+    db.flush()
+    assert _register(client, user, "REG-0006").status_code == 404
 
 
 def test_register_twice_is_refused_and_adds_nothing(client, db, user):
+    register_allowed_board(db, "REG-0003")
+    db.flush()
     assert _register(client, user, "REG-0003").status_code == 201
     assert _register(client, user, "REG-0003").status_code == 400
 
@@ -213,6 +242,8 @@ def test_register_twice_is_refused_and_adds_nothing(client, db, user):
 
 
 def test_audit_entry_holds_no_secret(client, db, user):
+    register_allowed_board(db, "REG-0004")
+    db.flush()
     _register(client, user, "REG-0004")
     event = db.query(AuditEvent).filter(AuditEvent.action == "vehicle.registered").one()
     flat = str(event.details).lower() + (event.actor_id or "")

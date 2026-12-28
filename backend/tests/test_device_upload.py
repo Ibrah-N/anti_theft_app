@@ -14,6 +14,7 @@ import pytest
 from app.core.config import settings
 from app.models.clip_upload import ClipUpload
 from app.services import clip_storage
+from tests.conftest import register_allowed_board
 
 pytestmark = pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not installed")
 
@@ -263,7 +264,7 @@ def test_bad_clip_ids_rejected(client, device):
     assert client.get("/api/device/clips/doesnotexist-0001", headers=device).status_code == 404
 
 
-def test_clips_are_private_to_their_own_vehicle(client, device, segments):
+def test_clips_are_private_to_their_own_vehicle(client, db, device, segments):
     clip = new_clip_id()
     start(client, device, clip)
     # a second owner with their own vehicle and key
@@ -280,6 +281,8 @@ def test_clips_are_private_to_their_own_vehicle(client, device, segments):
         "/api/auth/login", json={"email": "other@smartguard.com", "password": "secure123"}
     ).json()["access_token"]
     oh = {"Authorization": f"Bearer {tok}"}
+    register_allowed_board(db, "ESP32-OTHER")
+    db.commit()
     client.post(
         "/api/vehicle/register",
         json={"name": "Other", "reg_number": "OTHER-1", "device_id": "ESP32-OTHER"},

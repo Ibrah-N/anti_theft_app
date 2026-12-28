@@ -10,10 +10,12 @@ import pytest
 
 from app.models.vehicle import Vehicle
 from app.services import mqtt_handlers
-from tests.conftest import auth_headers_for
+from tests.conftest import auth_headers_for, register_allowed_board
 
 
-def test_register_vehicle(client, user):
+def test_register_vehicle(client, db, user):
+    register_allowed_board(db, "ESP32-0001")
+    db.commit()
     response = client.post(
         "/api/vehicle/register",
         json={

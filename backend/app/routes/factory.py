@@ -12,7 +12,7 @@ from app.core.dependencies import require_role
 from app.models.device import DeviceStatus
 from app.models.user import User, UserRole
 from app.schemas.factory import CertificateRegister, DeviceCreate, DeviceOut, StatusChange
-from app.services import device_registry
+from app.services import board_gate, device_registry
 from app.services.audit import client_ip
 from app.services.device_registry import RegistryError
 
@@ -85,6 +85,7 @@ def register_certificate(
     except RegistryError as exc:
         raise _as_http(exc) from exc
     db.commit()
+    board_gate.gate.invalidate(serial)
     if not outcome.created:
         response.status_code = 200
     return outcome.device
@@ -110,4 +111,5 @@ def change_status(
     except RegistryError as exc:
         raise _as_http(exc) from exc
     db.commit()
+    board_gate.gate.invalidate(serial)  # the backend's own check forgets its old answer
     return outcome.device

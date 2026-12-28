@@ -2,6 +2,11 @@
 # vigilX server setup — fresh Ubuntu 22.04/24.04, run as root:
 #   DUCKDNS_TOKEN=xxxx CERT_EMAIL=you@example.com bash setup.sh
 #
+#
+# OLD DESIGN: this script creates the shared-password device door on port 8883. That door is removed
+# in step 1.7 (docs/REGISTRY-GATE.md). Do not use this script for the production rebuild; it will be
+# replaced at plan items 5.5/5.6.
+#
 # Put backend-fixes.patch and firebase_credentials.json next to this script first.
 # Safe to re-run: existing secrets are reused from /root/vigilx-secrets.env.
 set -euo pipefail

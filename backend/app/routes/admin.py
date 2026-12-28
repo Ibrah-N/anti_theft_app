@@ -12,7 +12,7 @@ from app.models.audit_event import AuditEvent
 from app.models.device import CertificatePurpose, DeviceStatus
 from app.models.user import User, UserRole
 from app.schemas.factory import AdminStatusChange, AuditPage, CertificateRevoke, DeviceOut
-from app.services import device_registry
+from app.services import board_gate, device_registry
 from app.services.audit import client_ip
 from app.services.device_registry import RegistryError
 
@@ -90,6 +90,7 @@ def change_device_status(
     except RegistryError as exc:
         raise _as_http(exc) from exc
     db.commit()
+    board_gate.gate.invalidate(serial)  # the backend's own check forgets its old answer
     return outcome.device
 
 
@@ -114,4 +115,5 @@ def revoke_device_certificate(
     except RegistryError as exc:
         raise _as_http(exc) from exc
     db.commit()
+    board_gate.gate.invalidate(serial)  # the backend's own check forgets its old answer
     return outcome.device

@@ -141,7 +141,7 @@ def run_smoke(
         assert ws_check is not None
         problem = ws_check(state["access"])
         assert problem is None, problem
-        return "initial_state received; bad token refused"
+        return "no-vehicle account and bad token both refused"
 
     try:
         step("health and environment", health, fatal=True)
@@ -169,19 +169,23 @@ def _real_ws_check(base_url: str) -> WsCheck:
 
     ws_base = base_url.replace("https://", "wss://", 1).replace("http://", "ws://", 1)
 
-    def check(token: str) -> str | None:
-        import json
-
-        with connect(f"{ws_base}/ws?token={token}", open_timeout=10) as ws:
-            first = json.loads(ws.recv(timeout=10))
-            if first.get("type") != "initial_state":
-                return f"first message was {first.get('type')!r}, expected 'initial_state'"
+    def refused(url: str) -> bool:
         try:
-            with connect(f"{ws_base}/ws?token=not-a-real-token", open_timeout=10) as ws:
+            with connect(url, open_timeout=10) as ws:
                 ws.recv(timeout=5)
-            return "a bad token was NOT refused"
+            return False
         except (ConnectionClosed, InvalidStatus):
-            return None
+            return True
+
+    def check(token: str) -> str | None:
+        # Since step 1.7 the smoke account cannot own a vehicle (a vehicle needs a board the
+        # factory released), and the live channel is only for vehicle owners. So the test
+        # account is refused too; the owner path (initial_state) is covered by the unit tests.
+        if not refused(f"{ws_base}/ws?token={token}"):
+            return "an account with no vehicle was NOT refused"
+        if not refused(f"{ws_base}/ws?token=not-a-real-token"):
+            return "a bad token was NOT refused"
+        return None
 
     return check
 

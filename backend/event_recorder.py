@@ -1,5 +1,9 @@
 # event_recorder.py  —  sits next to simulator.py
 #
+# NOT WORKING since step 1.8: it authenticates with the old per-vehicle X-Device-Key, which is gone.
+# Step 1.9 turns the simulator and this recorder into a real device (certificate, port 8444).
+# See docs/DEVICE-API.md.
+#
 # Simulates what the REAL camera firmware will do for EVENT recording:
 #
 #   suspicious event ──► record to local "SD card" in ~N-second segments

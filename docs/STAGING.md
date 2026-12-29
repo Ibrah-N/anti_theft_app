@@ -8,6 +8,7 @@ You deploy to it first, run the smoke test, and only then trust a change enough 
 | URL | `vigilx.duckdns.org` | `vigilx-staging.duckdns.org` |
 | Backend port | 8000 | 8001 (localhost only) |
 | Database | `smartguard` | `vigilx_staging` (own user `vigilx_stg`) |
+| Device HTTPS (step 1.8) | not used | 8444 operating certificate / 8445 birth certificate (nginx, `docs/DEVICE-API.md`) |
 | MQTT broker | 1883 / 8883 (still the old shared-password design) | 1884 backend (this machine only) / 8894 devices with a certificate (own broker) |
 | Runs as | root | `vigilx-stg` (no shell, limited memory) |
 | Push notifications | on | **off** (`PUSH_ENABLED=False`) |

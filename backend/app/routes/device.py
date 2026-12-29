@@ -1,14 +1,15 @@
 # app/routes/device.py
 #
-# Endpoints used by the camera / firmware to put EVENT clips into the same
-# gallery the app already shows. Mounted at /api/device.
+# Endpoints used by the board / camera firmware. Mounted at /api/device.
+# Since step 1.8 the board proves itself with its CERTIFICATE (core/device_auth.py, docs/DEVICE-API.md);
+# the old per-vehicle shared key is gone. Clips go into the same gallery the app already shows.
 #
-#   POST   /key                                  (owner, JWT)  create / rotate the device key
-#   POST   /clips                                (device key)  announce a clip (safe to repeat)
-#   GET    /clips/{clip_id}                      (device key)  which segments does the server have?
-#   PUT    /clips/{clip_id}/segments/{index}     (device key)  upload one piece (safe to repeat)
-#   POST   /clips/{clip_id}/finish               (device key)  join pieces -> gallery item
-#   DELETE /clips/{clip_id}                      (device key)  give up on this clip
+#   POST   /enroll                               (birth cert)  ask for an operating certificate
+#   POST   /clips                                (certificate)  announce a clip (safe to repeat)
+#   GET    /clips/{clip_id}                      (certificate)  which segments does the server have?
+#   PUT    /clips/{clip_id}/segments/{index}     (certificate)  upload one piece (safe to repeat)
+#   POST   /clips/{clip_id}/finish               (certificate)  join pieces -> gallery item
+#   DELETE /clips/{clip_id}                      (certificate)  give up on this clip
 #
 # Everything is idempotent on purpose: on a cellular link a request can be cut
 # off after the server already acted on it, so the camera must be able to
@@ -22,15 +23,14 @@ import uuid
 from datetime import UTC, datetime
 from typing import Annotated
 
-from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Request, Response
 from fastapi import Path as PathParam
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.core.database import get_db
-from app.core.dependencies import get_current_vehicle
-from app.core.device_auth import generate_device_key, get_device_vehicle, hash_device_key
+from app.core.device_auth import DeviceIdentity, enrolling_device, get_device_vehicle
 from app.models.camera_media import CameraMedia, CameraMediaSource, CameraMediaType
 from app.models.clip_upload import ClipUpload, ClipUploadStatus
 from app.models.vehicle import Vehicle
@@ -39,10 +39,13 @@ from app.schemas.clip_upload import (
     ClipFinishRequest,
     ClipStartRequest,
     ClipStatusResponse,
-    DeviceKeyResponse,
+    EnrollRequest,
+    EnrollResponse,
 )
-from app.services import clip_storage
+from app.services import clip_storage, enrollment
+from app.services.audit import client_ip
 from app.services.clip_storage import CLIP_ID_PATTERN, ClipJoinError
+from app.services.device_registry import RegistryError
 from app.services.mqtt_handlers import notify_clip_ready
 
 logger = logging.getLogger(__name__)
@@ -83,23 +86,30 @@ def _status(db: Session, vehicle: Vehicle, upload: ClipUpload) -> ClipStatusResp
     )
 
 
-# ── Owner: create / rotate the device key ─────────────────────────────────────
-@router.post("/key", response_model=DeviceKeyResponse)
-def create_device_key(
-    vehicle: Vehicle = Depends(get_current_vehicle),
+# ── Board: ask for an operating certificate ───────────────────────────────────
+@router.post("/enroll", response_model=EnrollResponse)
+def enroll(
+    request: Request,
+    payload: EnrollRequest,
+    response: Response,
+    identity: DeviceIdentity = Depends(enrolling_device),
     db: Session = Depends(get_db),
 ):
     """
-    Called by the vehicle's OWNER (normal app login). Returns the key once;
-    only its hash is stored. Calling this again replaces the key, which
-    immediately stops the old one from working — use it if a key leaks.
+    Only a BIRTH certificate (port 8445) is accepted here, and nothing else accepts one. The board
+    sends a certificate request in its own name; we check it and write it down for the factory to
+    sign. Nothing is signed on this server. Sending the same request again returns the same answer.
     """
-    key = generate_device_key()
-    vehicle.device_key_hash = hash_device_key(key)
-    vehicle.device_key_created_at = datetime.now(UTC)
+    try:
+        row, created = enrollment.submit(
+            db, identity, csr_pem=payload.csr_pem, ip=client_ip(request)
+        )
+    except RegistryError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
     db.commit()
-    logger.info(f"Device key (re)created — vehicle {vehicle.id}")
-    return DeviceKeyResponse(device_id=vehicle.device_id, device_key=key)
+    if not created:
+        response.status_code = 200
+    return EnrollResponse(request_id=row.id, status=row.status, serial=identity.device.serial)
 
 
 # ── Camera: announce a clip ───────────────────────────────────────────────────

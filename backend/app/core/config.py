@@ -39,6 +39,10 @@ class Settings(BaseSettings):
     # the same file the broker trusts. The server uses it ONLY to check a revocation list before
     # storing it (it holds no CA key and cannot sign). Empty = revocation lists are switched off.
     OPERATING_TRUST_FILE: str = ""
+    # DEVICE HTTP API (step 1.8): the public file listing the ENROLLMENT root and issuing CA(s). Only
+    # the enrollment endpoint uses it, and it never mixes with OPERATING_TRUST_FILE. Empty = the
+    # enrollment endpoint is switched off (fail closed).
+    ENROLLMENT_TRUST_FILE: str = ""
 
     # LOGIN THROTTLING: failed logins counted over a sliding window (see services/login_throttle.py)
     LOGIN_THROTTLE_WINDOW_MINUTES: int = Field(default=15, gt=0, le=1440)

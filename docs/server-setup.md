@@ -211,7 +211,7 @@ echo "$U"; echo "$P"
 ### 3.7 Camera device key
 
 Each vehicle has a device key for the event-clip upload API (`/api/device/clips…`). Only its hash is stored in the DB (`vehicles.device_key_hash`).
-- Create or replace: `POST https://vigilx.duckdns.org/api/device/key` while logged in as the vehicle owner (Swagger: `/docs` → Authorize → try it). The response shows the key **once**.
+- (OLD DESIGN, removed in step 1.8 on staging; production still has it until its release, `docs/DEVICE-API.md`.) Create or replace: `POST https://vigilx.duckdns.org/api/device/key` while logged in as the vehicle owner (Swagger: `/docs` → Authorize → try it). The response shows the key **once**.
 - Put it in the camera firmware and in the simulator `.env` as `DEVICE_KEY`.
 - Calling it again replaces the key and immediately disables the old one. Use that if a key leaks.
 - A DB restore keeps existing keys. A fresh DB needs a new one.

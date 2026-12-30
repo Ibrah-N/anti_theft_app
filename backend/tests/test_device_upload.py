@@ -13,7 +13,9 @@ import pytest
 
 from app.core.config import settings
 from app.models.clip_upload import ClipUpload
+from app.models.device import CertificatePurpose, DeviceCertificate
 from app.services import clip_storage
+from tests import device_certs
 from tests.conftest import register_allowed_board
 
 pytestmark = pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not installed")
@@ -63,13 +65,43 @@ def segments(tmp_path_factory):
     return out
 
 
-@pytest.fixture()
-def device(client, auth_headers):
-    r = client.post("/api/device/key", headers=auth_headers)
-    assert r.status_code == 200, r.text
-    body = r.json()
-    assert body["device_key"].startswith("vgx_")
-    return {"X-Device-Id": body["device_id"], "X-Device-Key": body["device_key"]}
+@pytest.fixture
+def authority(tmp_path, monkeypatch):
+    authority = device_certs.Authority(tmp_path)
+    monkeypatch.setattr(settings, "OPERATING_TRUST_FILE", str(authority.operating_trust))
+    monkeypatch.setattr(settings, "ENROLLMENT_TRUST_FILE", str(authority.enrollment_trust))
+    return authority
+
+
+@pytest.fixture
+def vehicle(make_vehicle, user):
+    """The vehicle's board has a real, certificate-style name (STG-dddddd)."""
+    return make_vehicle(user, device_id="STG-000101")
+
+
+def board_headers(db, authority, serial):
+    """Register a real operating certificate for `serial` and return the headers nginx would send."""
+    cert, _ = authority.issue(serial)
+    from app.models.device import Device
+
+    device = db.query(Device).filter(Device.serial == serial).one()
+    db.add(
+        DeviceCertificate(
+            device_id=device.id,
+            purpose=CertificatePurpose.OPERATING.value,
+            cert_serial=format(cert.serial_number, "x"),
+            fingerprint_sha256=device_certs.fingerprint(cert),
+            not_before=cert.not_valid_before_utc,
+            not_after=cert.not_valid_after_utc,
+        )
+    )
+    db.commit()
+    return {"X-Device-Cert": device_certs.header_value(cert)}
+
+
+@pytest.fixture
+def device(db, vehicle, authority):
+    return board_headers(db, authority, vehicle.device_id)
 
 
 _counter = {"n": 0}
@@ -113,27 +145,28 @@ def probe(path):
 
 
 # ── Authentication ────────────────────────────────────────────────────────────
-def test_key_endpoint_needs_owner_login(client):
-    assert client.post("/api/device/key").status_code in (401, 403)
+def test_old_shared_key_is_gone(client, auth_headers):
+    assert client.post("/api/device/key", headers=auth_headers).status_code in (404, 405)
 
 
-def test_device_endpoints_reject_bad_credentials(client, device):
+def test_device_endpoints_reject_bad_credentials(client, device, authority):
     clip = new_clip_id()
     assert client.post("/api/device/clips", json={"client_clip_id": clip}).status_code == 401
-    bad_key = {**device, "X-Device-Key": "vgx_wrong"}
-    assert start(client, bad_key, clip).status_code == 401
-    unknown = {**device, "X-Device-Id": "no-such-device"}
-    assert start(client, unknown, clip).status_code == 401
-
-
-def test_rotating_key_disables_old_key(client, auth_headers):
-    first = client.post("/api/device/key", headers=auth_headers).json()
-    h1 = {"X-Device-Id": first["device_id"], "X-Device-Key": first["device_key"]}
-    assert start(client, h1, new_clip_id()).status_code == 200
-    second = client.post("/api/device/key", headers=auth_headers).json()
-    assert start(client, h1, new_clip_id()).status_code == 401
-    h2 = {"X-Device-Id": second["device_id"], "X-Device-Key": second["device_key"]}
-    assert start(client, h2, new_clip_id()).status_code == 200
+    # the old headers mean nothing any more
+    old = {"X-Device-Id": "STG-000101", "X-Device-Key": "vgx_anything"}
+    assert start(client, old, clip).status_code == 401
+    # a certificate from the wrong tree (the enrollment tree) is refused here
+    birth, _ = authority.issue("STG-000101", kind="birth")
+    assert (
+        start(client, {"X-Device-Cert": device_certs.header_value(birth)}, clip).status_code == 401
+    )
+    # a good certificate nobody registered is refused
+    stranger, _ = authority.issue("STG-000999")
+    assert (
+        start(client, {"X-Device-Cert": device_certs.header_value(stranger)}, clip).status_code
+        == 401
+    )
+    assert start(client, {"X-Device-Cert": "garbage"}, clip).status_code == 401
 
 
 # ── Happy path, retries, missing pieces ───────────────────────────────────────
@@ -264,7 +297,7 @@ def test_bad_clip_ids_rejected(client, device):
     assert client.get("/api/device/clips/doesnotexist-0001", headers=device).status_code == 404
 
 
-def test_clips_are_private_to_their_own_vehicle(client, db, device, segments):
+def test_clips_are_private_to_their_own_vehicle(client, db, device, segments, authority):
     clip = new_clip_id()
     start(client, device, clip)
     # a second owner with their own vehicle and key
@@ -281,15 +314,14 @@ def test_clips_are_private_to_their_own_vehicle(client, db, device, segments):
         "/api/auth/login", json={"email": "other@smartguard.com", "password": "secure123"}
     ).json()["access_token"]
     oh = {"Authorization": f"Bearer {tok}"}
-    register_allowed_board(db, "ESP32-OTHER")
+    register_allowed_board(db, "STG-000102")
     db.commit()
     client.post(
         "/api/vehicle/register",
-        json={"name": "Other", "reg_number": "OTHER-1", "device_id": "ESP32-OTHER"},
+        json={"name": "Other", "reg_number": "OTHER-1", "device_id": "STG-000102"},
         headers=oh,
     )
-    k = client.post("/api/device/key", headers=oh).json()
-    other = {"X-Device-Id": k["device_id"], "X-Device-Key": k["device_key"]}
+    other = board_headers(db, authority, "STG-000102")
     assert client.get(f"/api/device/clips/{clip}", headers=other).status_code == 404
     assert put_seg(client, other, clip, 0, segments[0]).status_code == 404
 

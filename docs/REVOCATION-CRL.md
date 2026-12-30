@@ -106,7 +106,7 @@ The broker **will not start** if `crlfile` points to a missing file, so the file
 that line is added.
 
 1. Merge and deploy (`deploy/deploy.sh main`). The migration creates `crl_publications`.
-2. Add `OPERATING_TRUST_FILE=/etc/mosquitto-staging/operating-trust.pem` to `/etc/vigilx-staging/backend.env`, make sure `vigilx-stg` can read that file, restart `vigilx-staging`.
+2. Add `OPERATING_TRUST_FILE=/etc/vigilx-staging/operating-trust.pem` to `/etc/vigilx-staging/backend.env` (a root-owned, mode 644 public copy of the trust file; the backend user cannot read the broker's own folder, so keep this second copy and refresh it whenever the CA trust file changes), then restart `vigilx-staging`.
 3. Let the sync login read the new table: `GRANT SELECT ON crl_publications TO vigilx_acl_sync;`
 4. From the Mac: run `publish_crl.py` (an empty list is fine).
 5. Install the updated program **and** its checker: `acl_sync.py` → `/usr/local/sbin/vigilx-acl-sync`, `tools/pki/crl.py` → `/usr/local/sbin/vigilx_pki_crl.py` (both root-owned, mode 755/644). Install the new `vigilx-acl-sync.service`, `systemctl daemon-reload`.

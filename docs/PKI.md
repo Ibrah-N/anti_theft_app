@@ -163,8 +163,8 @@ with no renewal".
 | **1.5** | **Broker: one login per device, ACLs; two separate trees**, see `docs/BROKER.md` | done |
 | 1.6a | Instant revocation: administrator block/revoke endpoints and the broker's guest list, see `docs/REVOCATION.md` | done |
 | **1.6b** | **Signed revocation list (CRL) for new connections**, see `docs/REVOCATION-CRL.md` | **done in this change** |
-| 1.7 | Backend checks device status | |
-| 1.8 | Device HTTP API with client certificates, and the enrollment host | |
+| 1.7 | Backend only trusts registered boards; the shared-password device door is removed, see `docs/REGISTRY-GATE.md` | done |
+| **1.8** | **Device HTTP API with client certificates, and the enrollment endpoint**, see `docs/DEVICE-API.md` | **done in this change** |
 | 1.9 | Simulator as a real device | |
 | 1.10 | Renewal and re-enrollment (new step, proven by the simulator) | |
 

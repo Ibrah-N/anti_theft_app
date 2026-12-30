@@ -7,6 +7,7 @@ from app.models.clip_upload import ClipUpload, ClipUploadStatus
 from app.models.crl_publication import CrlPublication
 from app.models.device import CertificatePurpose, Device, DeviceCertificate, DeviceStatus
 from app.models.device_token import DeviceToken
+from app.models.enrollment_request import EnrollmentRequest, EnrollmentStatus
 from app.models.gps_reading import GPSReading
 from app.models.login_failure import LoginFailure
 from app.models.user import User, UserRole
@@ -20,6 +21,8 @@ __all__ = [
     "DeviceToken",
     "LoginFailure",
     "CrlPublication",
+    "EnrollmentRequest",
+    "EnrollmentStatus",
     "Device",
     "DeviceCertificate",
     "CertificatePurpose",

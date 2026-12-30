@@ -11,8 +11,9 @@ from app.core.database import get_db
 from app.core.dependencies import require_role
 from app.models.device import DeviceStatus
 from app.models.user import User, UserRole
+from app.schemas.clip_upload import EnrollmentOut
 from app.schemas.factory import CertificateRegister, DeviceCreate, DeviceOut, StatusChange
-from app.services import board_gate, device_registry
+from app.services import board_gate, device_registry, enrollment
 from app.services.audit import client_ip
 from app.services.device_registry import RegistryError
 
@@ -113,3 +114,18 @@ def change_status(
     db.commit()
     board_gate.gate.invalidate(serial)  # the backend's own check forgets its old answer
     return outcome.device
+
+
+@router.get("/enrollments", response_model=list[EnrollmentOut])
+def waiting_enrollments(user: User = Depends(factory_only), db: Session = Depends(get_db)):
+    """Certificate requests boards have sent and nobody has signed yet (oldest first)."""
+    return [
+        {
+            "request_id": row.id,
+            "serial": serial,
+            "csr_pem": row.csr_pem,
+            "public_key_sha256": row.public_key_fingerprint,
+            "created_at": row.created_at,
+        }
+        for row, serial in enrollment.pending(db)
+    ]

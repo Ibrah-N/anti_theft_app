@@ -5,6 +5,9 @@
 # the old per-vehicle shared key is gone. Clips go into the same gallery the app already shows.
 #
 #   POST   /enroll                               (birth cert)  ask for an operating certificate
+#   GET    /enroll/{id}                          (birth cert)  collect it once the factory signed it
+#   POST   /renew                                (operating cert, last 60 days)  ask for a replacement
+#   GET    /renew/{id}                           (operating cert)  collect it
 #   POST   /clips                                (certificate)  announce a clip (safe to repeat)
 #   GET    /clips/{clip_id}                      (certificate)  which segments does the server have?
 #   PUT    /clips/{clip_id}/segments/{index}     (certificate)  upload one piece (safe to repeat)
@@ -30,15 +33,22 @@ from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.core.database import get_db
-from app.core.device_auth import DeviceIdentity, enrolling_device, get_device_vehicle
+from app.core.device_auth import (
+    DeviceIdentity,
+    current_device,
+    enrolling_device,
+    get_device_vehicle,
+)
 from app.models.camera_media import CameraMedia, CameraMediaSource, CameraMediaType
 from app.models.clip_upload import ClipUpload, ClipUploadStatus
+from app.models.enrollment_request import RequestKind
 from app.models.vehicle import Vehicle
 from app.schemas.camera_media import CameraMediaResponse
 from app.schemas.clip_upload import (
     ClipFinishRequest,
     ClipStartRequest,
     ClipStatusResponse,
+    CollectResponse,
     EnrollRequest,
     EnrollResponse,
 )
@@ -110,6 +120,60 @@ def enroll(
     if not created:
         response.status_code = 200
     return EnrollResponse(request_id=row.id, status=row.status, serial=identity.device.serial)
+
+
+@router.get("/enroll/{request_id}", response_model=CollectResponse)
+def collect_enrollment(
+    request_id: int,
+    identity: DeviceIdentity = Depends(enrolling_device),
+    db: Session = Depends(get_db),
+):
+    """Birth certificate only: read YOUR OWN request; the certificate appears once it is issued."""
+    return _collect(db, identity, request_id, RequestKind.ENROLLMENT)
+
+
+# ── Board: renew the operating certificate before it expires ───────────────────
+@router.post("/renew", response_model=EnrollResponse)
+def renew(
+    request: Request,
+    payload: EnrollRequest,
+    response: Response,
+    identity: DeviceIdentity = Depends(current_device),
+    db: Session = Depends(get_db),
+):
+    """
+    A board whose operating certificate is in its last 60 days asks for a replacement with a NEW
+    key. The old certificate keeps working until it expires. Same checks as /enroll.
+    """
+    try:
+        row, created = enrollment.submit(
+            db, identity, csr_pem=payload.csr_pem, ip=client_ip(request), kind=RequestKind.RENEWAL
+        )
+    except RegistryError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+    db.commit()
+    if not created:
+        response.status_code = 200
+    return EnrollResponse(request_id=row.id, status=row.status, serial=identity.device.serial)
+
+
+@router.get("/renew/{request_id}", response_model=CollectResponse)
+def collect_renewal(
+    request_id: int,
+    identity: DeviceIdentity = Depends(current_device),
+    db: Session = Depends(get_db),
+):
+    return _collect(db, identity, request_id, RequestKind.RENEWAL)
+
+
+def _collect(db: Session, identity: DeviceIdentity, request_id: int, kind: RequestKind):
+    try:
+        row = enrollment.collect(db, identity, request_id, kind)
+    except RegistryError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+    return CollectResponse(
+        request_id=row.id, kind=row.kind, status=row.status, certificate_pem=row.certificate_pem
+    )
 
 
 # ── Camera: announce a clip ───────────────────────────────────────────────────

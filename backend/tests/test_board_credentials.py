@@ -5,14 +5,17 @@ simulator only ever talking to staging.
 """
 
 import datetime as dt
+import json
 import os
 import sys
 from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
+from cryptography import x509
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.x509.oid import NameOID
 
 from tests import device_certs
 
@@ -188,3 +191,234 @@ def test_the_check_tool_reports_plainly(tmp_path, authority, capsys):
     assert (
         bc._main(["enroll", "--board", str(folder), "--host", "vigilx.duckdns.org"]) == 1
     )  # no birth files
+
+
+# ── step 1.10: renew and collect ─────────────────────────────────────────────
+class FakeServer:
+    """Stands in for the network: records what the board sent, answers what we script."""
+
+    def __init__(self):
+        self.calls = []
+        self.answers = []
+
+    def __call__(self, request, context):
+        body = request.data.decode() if request.data else None
+        self.calls.append((request.get_method(), request.full_url, body))
+        return self.answers.pop(0)
+
+
+@pytest.fixture
+def fake(monkeypatch):
+    server = FakeServer()
+    monkeypatch.setattr(bc, "_call", server)
+    return server
+
+
+def signed_for(authority, csr_pem: str, *, serial="STG-000401", days=365):
+    """What the factory hands back for a board's request."""
+    from cryptography.hazmat.primitives import hashes
+
+    csr = x509.load_pem_x509_csr(csr_pem.encode())
+    now = dt.datetime.now(dt.UTC)
+    return (
+        x509.CertificateBuilder()
+        .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, serial)]))
+        .issuer_name(authority.operating.ca.subject)
+        .public_key(csr.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - dt.timedelta(minutes=1))
+        .not_valid_after(now + dt.timedelta(days=days))
+        .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+        .add_extension(
+            x509.ExtendedKeyUsage([x509.oid.ExtendedKeyUsageOID.CLIENT_AUTH]), critical=False
+        )
+        .sign(authority.operating.key, hashes.SHA256())
+    )
+
+
+def expiring_board(tmp_path, authority, days):
+    key = ec.generate_private_key(ec.SECP256R1())
+    cert = device_certs.hand_made(authority.operating, "STG-000401", days=days, key=key)
+    folder = write_board(tmp_path / "board", authority, cert=cert, key=key)
+    birth, birth_key = authority.issue("STG-000401", "birth")
+    write_board(folder, authority, kind="birth", cert=birth, key=birth_key)
+    return folder
+
+
+def test_renew_makes_a_new_key_and_asks_through_the_operating_door(tmp_path, authority, fake):
+    folder = expiring_board(tmp_path, authority, 20)
+    fake.answers.append((200, {"request_id": 7, "status": "pending"}))
+    status, _ = bc.renew(folder)
+    assert status == 200
+    method, url, body = fake.calls[0]
+    assert url == f"https://{bc.DEFAULT_HOST}:8444/api/device/renew" and method == "POST"
+    csr = x509.load_pem_x509_csr(json.loads(body)["csr_pem"].encode())
+    old = serialization.load_pem_private_key((folder / "operating.key").read_bytes(), None)
+    assert csr.public_key() != old.public_key()  # a NEW key
+    assert (folder / "next" / "next.key").stat().st_mode & 0o777 == 0o600
+    assert json.loads((folder / "next" / "request.json").read_text()) == {
+        "request_id": 7,
+        "kind": "renewal",
+    }
+
+
+def test_renew_twice_keeps_the_same_new_key(tmp_path, authority, fake):
+    folder = expiring_board(tmp_path, authority, 20)
+    fake.answers += [(200, {"request_id": 7}), (200, {"request_id": 7})]
+    bc.renew(folder)
+    first = (folder / "next" / "next.key").read_bytes()
+    bc.renew(folder)
+    assert (folder / "next" / "next.key").read_bytes() == first
+    assert json.loads(fake.calls[0][2]) == json.loads(fake.calls[1][2])
+
+
+def test_an_expired_certificate_falls_back_to_the_birth_certificate(tmp_path, authority, fake):
+    key = ec.generate_private_key(ec.SECP256R1())
+    cert = device_certs.hand_made(
+        authority.operating, "STG-000401", days=10, start_days=-50, key=key
+    )
+    folder = write_board(tmp_path / "board", authority, cert=cert, key=key)
+    birth, birth_key = authority.issue("STG-000401", "birth")
+    write_board(folder, authority, kind="birth", cert=birth, key=birth_key)
+    fake.answers.append((200, {"request_id": 9}))
+    bc.renew(folder)
+    assert fake.calls[0][1] == f"https://{bc.DEFAULT_HOST}:8445/api/device/enroll"
+    assert json.loads((folder / "next" / "request.json").read_text())["kind"] == "enrollment"
+
+
+def test_expired_and_no_birth_certificate_says_so(tmp_path, authority, fake):
+    key = ec.generate_private_key(ec.SECP256R1())
+    cert = device_certs.hand_made(
+        authority.operating, "STG-000401", days=10, start_days=-50, key=key
+    )
+    folder = write_board(tmp_path / "board", authority, cert=cert, key=key)
+    with pytest.raises(bc.BoardError, match="no birth.pem"):
+        bc.renew(folder)
+    assert fake.calls == []
+
+
+def test_switching_from_renewal_to_enrollment_starts_with_a_fresh_key(tmp_path, authority, fake):
+    folder = expiring_board(tmp_path, authority, 20)
+    fake.answers.append((200, {"request_id": 7}))
+    bc.renew(folder)
+    first = (folder / "next" / "next.key").read_bytes()
+    later = dt.datetime.now(dt.UTC) + dt.timedelta(days=30)  # the operating certificate has expired
+    fake.answers.append((200, {"request_id": 8}))
+    bc.renew(folder, now=later)
+    assert (folder / "next" / "next.key").read_bytes() != first
+    assert json.loads((folder / "next" / "request.json").read_text())["kind"] == "enrollment"
+
+
+def test_renew_refuses_other_servers(tmp_path, authority, fake):
+    folder = expiring_board(tmp_path, authority, 20)
+    with pytest.raises(bc.BoardError):
+        bc.renew(folder, "vigilx.duckdns.org")
+    assert fake.calls == []
+
+
+def asked(folder, authority, fake, request_id=7):
+    fake.answers.append((200, {"request_id": request_id}))
+    bc.renew(folder)
+    csr = (folder / "next" / "next.csr").read_text()
+    return csr, signed_for(authority, csr)
+
+
+def test_collect_while_waiting_changes_nothing(tmp_path, authority, fake):
+    folder = expiring_board(tmp_path, authority, 20)
+    asked(folder, authority, fake)
+    before = (folder / "operating.pem").read_bytes()
+    fake.answers.append((200, {"status": "pending", "certificate_pem": None}))
+    state, _ = bc.collect(folder)
+    assert state == "pending" and (folder / "operating.pem").read_bytes() == before
+    assert fake.calls[-1][1] == f"https://{bc.DEFAULT_HOST}:8444/api/device/renew/7"
+
+
+def test_collect_installs_the_new_certificate_and_keeps_the_old_one(tmp_path, authority, fake):
+    folder = expiring_board(tmp_path, authority, 20)
+    csr, new = asked(folder, authority, fake)
+    old_pem = (folder / "operating.pem").read_bytes()
+    new_key = (folder / "next" / "next.key").read_bytes()
+    fake.answers.append(
+        (200, {"status": "issued", "certificate_pem": new.public_bytes(PEM).decode()})
+    )
+    state, message = bc.collect(folder)
+    assert state == "installed" and "valid until" in message
+    assert (folder / "operating.key").read_bytes() == new_key
+    assert (folder / "operating.key").stat().st_mode & 0o777 == 0o600
+    assert bc.load_board(folder).not_after == new.not_valid_after_utc
+    assert not (folder / "next").exists()
+    saved = sorted((folder / "previous").iterdir())
+    assert len(saved) == 2 and any(p.read_bytes() == old_pem for p in saved)
+
+
+def test_collect_refuses_a_certificate_for_another_key(tmp_path, authority, fake):
+    folder = expiring_board(tmp_path, authority, 20)
+    asked(folder, authority, fake)
+    other = signed_for(authority, device_certs.csr_pem("STG-000401"))
+    before = (folder / "operating.pem").read_bytes(), (folder / "operating.key").read_bytes()
+    fake.answers.append(
+        (200, {"status": "issued", "certificate_pem": other.public_bytes(PEM).decode()})
+    )
+    with pytest.raises(bc.BoardError, match="not for our new key"):
+        bc.collect(folder)
+    assert (
+        (folder / "operating.pem").read_bytes(),
+        (folder / "operating.key").read_bytes(),
+    ) == before
+    assert (folder / "next").exists()
+
+
+def test_collect_refuses_another_board_or_another_authority(tmp_path, authority, fake):
+    folder = expiring_board(tmp_path, authority, 20)
+    csr, _ = asked(folder, authority, fake)
+    wrong_name = signed_for(authority, csr, serial="STG-000999")
+    fake.answers.append(
+        (200, {"status": "issued", "certificate_pem": wrong_name.public_bytes(PEM).decode()})
+    )
+    with pytest.raises(bc.BoardError, match="different board"):
+        bc.collect(folder)
+    # a certificate from the ENROLLMENT tree must not be installed as an operating certificate
+    csr_obj = x509.load_pem_x509_csr(csr.encode())
+    from cryptography.hazmat.primitives import hashes
+
+    now = dt.datetime.now(dt.UTC)
+    wrong_ca = (
+        x509.CertificateBuilder()
+        .subject_name(csr_obj.subject)
+        .issuer_name(authority.enrollment.ca.subject)
+        .public_key(csr_obj.public_key())
+        .serial_number(5)
+        .not_valid_before(now - dt.timedelta(minutes=1))
+        .not_valid_after(now + dt.timedelta(days=300))
+        .sign(authority.enrollment.key, hashes.SHA256())
+    )
+    fake.answers.append(
+        (200, {"status": "issued", "certificate_pem": wrong_ca.public_bytes(PEM).decode()})
+    )
+    with pytest.raises(bc.BoardError, match="Operating CA"):
+        bc.collect(folder)
+
+
+def test_collect_without_a_request_says_what_to_do(tmp_path, authority, fake):
+    folder = expiring_board(tmp_path, authority, 20)
+    with pytest.raises(bc.BoardError, match="run  renew"):
+        bc.collect(folder)
+
+
+def test_collect_reports_a_server_refusal(tmp_path, authority, fake):
+    folder = expiring_board(tmp_path, authority, 20)
+    asked(folder, authority, fake)
+    fake.answers.append((404, {"detail": "Request not found"}))
+    with pytest.raises(bc.BoardError, match="404"):
+        bc.collect(folder)
+
+
+def test_an_expired_board_checks_with_a_warning_not_an_error(tmp_path, authority):
+    key = ec.generate_private_key(ec.SECP256R1())
+    cert = device_certs.hand_made(
+        authority.operating, "STG-000401", days=10, start_days=-50, key=key
+    )
+    folder = write_board(tmp_path / "board", authority, cert=cert, key=key)
+    with pytest.raises(bc.BoardError, match="renew"):
+        bc.load_board(folder)
+    assert "expired" in bc.load_board(folder, allow_expired=True).warnings[0]

@@ -47,7 +47,7 @@ file, key does not match, expired ...).
 Install the simulator's libraries once (they are separate from the backend's):
 ```bash
 python3 -m venv ~/vigilx-sim-venv && source ~/vigilx-sim-venv/bin/activate
-pip install -r simulator_requirements.txt paho-mqtt python-dotenv
+pip install -r simulator_requirements.txt
 ```
 Run it:
 ```bash
@@ -77,7 +77,16 @@ python3 board_credentials.py enroll --board ~/vigilx-test-board5
 ```
 It shows the **birth** certificate to port 8445 and sends `operating.csr`. Answer: `STATUS 200 ...
 "status": "pending"`. The factory sees it with `GET /api/factory/enrollments`. Nothing is signed by
-the server. Step 1.10 completes the loop.
+the server.
+
+**Renewing (step 1.10).** `renew` makes a NEW key and asks for a new certificate (with the operating
+certificate in its last 60 days, or with the birth certificate if it has expired); `collect` installs
+the answer once the factory has signed it. The full walk-through is `docs/RENEWAL.md`.
+
+```bash
+python3 board_credentials.py renew   --board ~/vigilx-test-board5
+python3 board_credentials.py collect --board ~/vigilx-test-board5
+```
 
 ## 7. Settings (all optional)
 

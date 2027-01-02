@@ -112,7 +112,7 @@ inside a git folder and never overwrite an existing file):
 | **Factory** (plan 5.1) | The device makes its own key pair inside the chip and sends a request (CSR). The enrollment CA signs a **birth** certificate; the operating CA signs the first **operating** certificate. The device is registered in the device registry (`devices`, `device_certificates`). |
 | **Normal life** | The device connects to MQTT with its operating certificate. The broker reads the device name from it and allows only that device's own topics. |
 | **Renewal** (about 60 days before expiry) | The device sends a new request over its still-valid operating certificate. The server signs a new certificate. The device switches over and confirms. Renewal times are randomised so the fleet never renews all at once. |
-| **Birth certificate renewal** (starts about 12 months before its 5 years end) | The birth **key** never changes, it stays inside the chip. Only the **certificate** is replaced: the device sends a new request for the same key over its still-valid birth certificate and the enrollment endpoint signs a new one. Built in step 1.10. If a board sits switched off until its birth certificate has expired, whether the enrollment endpoint accepts it for a limited grace period is decided in 1.10; without a grace period the board needs a service visit. |
+| **Birth certificate renewal** (starts about 12 months before its 5 years end) | The birth **key** never changes, it stays inside the chip. Only the **certificate** is replaced: the device sends a new request for the same key over its still-valid birth certificate and the enrollment endpoint signs a new one. **Not built yet** (step 1.10 renews the *operating* certificate only; the first birth certificates expire in 2031, so this is decided before then, see `docs/RENEWAL.md` section 8). A board whose birth certificate has expired gets no grace period and needs a service visit. |
 | **Operating certificate lapsed** (car parked for months) | The device falls back to its birth certificate, asks the enrollment endpoint for a new operating certificate and carries on. No customer action. |
 | **Operating certificate revoked** (suspected compromise) | The broker refuses it within about a minute. Re-enrollment through the birth certificate needs the **owner's approval in the app**; the owner is notified and the event is audited. |
 | **Stolen** | The owner marks the device stolen. Its certificates are revoked, the backend drops its messages and re-enrollment is refused. |
@@ -165,8 +165,8 @@ with no renewal".
 | 1.6b | Signed revocation list (CRL) for new connections, see `docs/REVOCATION-CRL.md` | done |
 | 1.7 | Backend only trusts registered boards; the shared-password device door is removed, see `docs/REGISTRY-GATE.md` | done |
 | 1.8 | Device HTTP API with client certificates, and the enrollment endpoint, see `docs/DEVICE-API.md` | done |
-| **1.9** | **The simulator is a real board** (certificate, staging only), see `docs/SIMULATOR.md` | **done in this change** |
-| 1.10 | Renewal and re-enrollment (new step, proven by the simulator) | |
+| 1.9 | The simulator is a real board (certificate, staging only), see `docs/SIMULATOR.md` | done |
+| **1.10** | **Renewal and re-enrollment** of the operating certificate, see `docs/RENEWAL.md` | **done in this change** |
 
 ## 7. Troubleshooting
 

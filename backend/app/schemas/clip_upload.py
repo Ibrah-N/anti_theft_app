@@ -48,6 +48,21 @@ class EnrollmentOut(BaseModel):
 
     request_id: int
     serial: str
+    kind: str
+    device_status: str
     csr_pem: str
     public_key_sha256: str
     created_at: datetime
+
+
+class IssueRequest(BaseModel):
+    certificate_pem: str = Field(min_length=100, max_length=4000)
+
+
+class CollectResponse(BaseModel):
+    """A board reading its own request: the certificate appears once the factory has signed it."""
+
+    request_id: int
+    kind: str
+    status: str
+    certificate_pem: str | None = None

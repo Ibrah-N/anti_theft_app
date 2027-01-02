@@ -66,11 +66,18 @@ A certificate is public, so a header holding one proves nothing by itself. Three
   serial>`, no extensions. A board can ask only in its **own** name.
 * We **record** it and answer `{"request_id", "status": "pending", "serial"}`. **Nothing is signed on
   the server.** The Operating CA key stays on the provisioning computer. (Online signing is decided
-  in steps 1.10 and 5.5.)
+  in step 5.5.)
 * Sending the same request again returns the same answer. A new request replaces the waiting one.
   At most 10 requests per board per day (`429` after that).
 * The factory lists waiting requests with `GET /api/factory/enrollments` and signs them with the
-  issuing tool (`docs/PROVISIONING.md`). Step 1.10 connects the two ends.
+  batch tool (`docs/RENEWAL.md`); the board then collects its certificate (step 1.10):
+  `GET /api/device/enroll/<request_id>` on port 8445 (birth certificate) answers
+  `{request_id, kind, status, certificate_pem}`; the certificate is there once `status` is `issued`.
+  A board can read only its **own** requests (anything else is `404`).
+* **Renewal:** `POST /api/device/renew` on port 8444 (operating certificate) with the same body, only
+  in the last 60 days of the certificate presented (`409 Too early` before that). Collect with
+  `GET /api/device/renew/<request_id>`. Every request needs a **new** key (`422` if a key was used
+  before). Requests and renewals share the limit of 10 a day.
 
 ## 6. What changed for existing things
 

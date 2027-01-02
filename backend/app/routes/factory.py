@@ -9,9 +9,9 @@ from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.core.dependencies import require_role
-from app.models.device import DeviceStatus
+from app.models.device import Device, DeviceStatus
 from app.models.user import User, UserRole
-from app.schemas.clip_upload import EnrollmentOut
+from app.schemas.clip_upload import EnrollmentOut, IssueRequest
 from app.schemas.factory import CertificateRegister, DeviceCreate, DeviceOut, StatusChange
 from app.services import board_gate, device_registry, enrollment
 from app.services.audit import client_ip
@@ -86,7 +86,6 @@ def register_certificate(
     except RegistryError as exc:
         raise _as_http(exc) from exc
     db.commit()
-    board_gate.gate.invalidate(serial)
     if not outcome.created:
         response.status_code = 200
     return outcome.device
@@ -122,10 +121,52 @@ def waiting_enrollments(user: User = Depends(factory_only), db: Session = Depend
     return [
         {
             "request_id": row.id,
-            "serial": serial,
+            "serial": device.serial,
+            "kind": row.kind,
+            "device_status": device.status,
             "csr_pem": row.csr_pem,
             "public_key_sha256": row.public_key_fingerprint,
             "created_at": row.created_at,
         }
-        for row, serial in enrollment.pending(db)
+        for row, device in enrollment.pending(db)
     ]
+
+
+@router.post("/enrollments/{request_id}/issue", response_model=EnrollmentOut)
+def issue_enrollment(
+    request_id: int,
+    payload: IssueRequest,
+    request: Request,
+    response: Response,
+    user: User = Depends(factory_only),
+    db: Session = Depends(get_db),
+):
+    """
+    Hand back the operating certificate signed for a waiting request (step 1.10). The server
+    checks it completely (our CA signed it, for this board, for the key the board sent, within the
+    allowed lifetime) and only then records it, so the board can collect it.
+    """
+    try:
+        row, created = enrollment.issue(
+            db,
+            request_id=request_id,
+            certificate_pem=payload.certificate_pem,
+            actor_id=user.id,
+            ip=client_ip(request),
+        )
+        serial = db.get(Device, row.device_id).serial  # type: ignore[union-attr]
+    except RegistryError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+    db.commit()
+    board_gate.gate.invalidate(serial)
+    if not created:
+        response.status_code = 200
+    return {
+        "request_id": row.id,
+        "serial": serial,
+        "kind": row.kind,
+        "device_status": db.get(Device, row.device_id).status,  # type: ignore[union-attr]
+        "csr_pem": row.csr_pem,
+        "public_key_sha256": row.public_key_fingerprint,
+        "created_at": row.created_at,
+    }

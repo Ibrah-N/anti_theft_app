@@ -90,6 +90,9 @@ class DeviceCertificate(Base):
     not_after: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     revoke_reason: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    # SHA-256 of the certificate's public key (step 1.10): lets us refuse a renewal that reuses a key.
+    # Empty for certificates registered before 1.10.
+    public_key_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )

@@ -110,6 +110,22 @@ class Registry:
         )
         self._expect(status, payload, {200, 201})
 
+    # ── renewal and re-enrollment (step 1.10) ───────────────────────────────
+    def waiting_requests(self) -> list[dict[str, Any]]:
+        status, payload = self._call("GET", "/api/factory/enrollments", None, self._token)
+        self._expect(status, payload, {200})
+        return payload
+
+    def hand_back(self, request_id: int, certificate_pem: str) -> dict[str, Any]:
+        status, payload = self._call(
+            "POST",
+            f"/api/factory/enrollments/{request_id}/issue",
+            {"certificate_pem": certificate_pem},
+            self._token,
+        )
+        self._expect(status, payload, {200, 201})
+        return payload
+
     # ── revocation lists (step 1.6b) ─────────────────────────────────────────
     def revoked_certificates(self) -> dict[str, Any]:
         status, payload = self._call("GET", "/api/crl/revoked", None, self._token)

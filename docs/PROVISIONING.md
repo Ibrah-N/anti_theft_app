@@ -86,3 +86,9 @@ Then release the board (`status: unclaimed`) as in FACTORY-API.md. It succeeds o
 ## Production
 
 Not yet. The production issuing CAs do not exist until the key ceremony (plan 5.5), and production signing belongs on the provisioning station (plan 5.1). The tool already asks you to type `PRODUCTION` for that environment.
+
+## Signing renewals in a batch (step 1.10)
+
+Boards that need a new operating certificate leave a request on the server. Sign all of them with
+`tools/provision/issue_pending.py`, see `docs/RENEWAL.md`. This is separate from issuing a board's first
+certificates (`issue_cert.py` above).

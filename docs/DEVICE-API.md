@@ -80,7 +80,7 @@ A certificate is public, so a header holding one proves nothing by itself. Three
 | `vehicles.device_key_hash`, `device_key_created_at` | dropped by migration `f8b4d1e6a259` |
 | `/api/device/...` on the normal site (443) | `404`; boards use 8444 / 8445 |
 | camera upload endpoints | same paths and behaviour, authenticated by certificate; the board must be attached to a vehicle (`409` otherwise) |
-| `backend/event_recorder.py` (old prototype camera script) | sends the old key and no longer works; it becomes a real device in step 1.9 |
+| `backend/event_recorder.py` (prototype camera script) | uses its certificate on port 8444 since step 1.9 (`docs/SIMULATOR.md`) |
 
 ## 7. Settings and files
 

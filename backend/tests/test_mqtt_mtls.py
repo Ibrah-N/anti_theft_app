@@ -866,3 +866,40 @@ def test_devices_can_only_come_in_with_a_certificate(conf, certificate_port, rem
     assert "require_certificate true" in door
     assert not any(line.startswith("password_file") for line in door)
     assert "per_listener_settings true" in _blocks((REPO / conf).read_text())[0]
+
+
+# ── the simulator's own connection code (step 1.9) ───────────────────────────
+def test_the_simulators_connection_code_works_against_the_real_broker(
+    broker, server_ca, device, backend, tmp_path
+):
+    """Load a board folder exactly as simulator.py does and connect with board_credentials only."""
+    sys.path.insert(0, str(REPO / "backend"))
+    import board_credentials
+
+    cert, key = broker.pki.device_files(tmp_path, SERIAL_A, "operating")
+    folder = tmp_path / "board"
+    folder.mkdir()
+    (folder / "operating.pem").write_bytes(cert.read_bytes())
+    (folder / "operating.key").write_bytes(key.read_bytes())
+    os.chmod(folder / "operating.key", 0o600)
+    board = board_credentials.load_board(folder)
+    assert board.serial == SERIAL_A
+
+    backend.subscribe("sg/#")
+    connected = threading.Event()
+    sim = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=f"sim-{board.serial}")
+    sim.on_connect = lambda c, u, f, rc, p: connected.set() if not rc.is_failure else None
+    board_credentials.configure_mqtt(sim, board, ca_file=server_ca)  # certificate, no password
+    sim.connect("localhost", broker.ports[8894], keepalive=30)
+    sim.loop_start()
+    try:
+        assert connected.wait(5), broker.logs()
+        sim.publish(f"sg/{SERIAL_A}/status", b"from-the-simulator", qos=1).wait_for_publish(3)
+        assert backend.got(f"sg/{SERIAL_A}/status", b"from-the-simulator")
+        sim.publish(f"sg/{SERIAL_B}/status", b"not-mine", qos=1).wait_for_publish(3)
+        assert not backend.got(
+            f"sg/{SERIAL_B}/status", b"not-mine", wait=1.5
+        )  # another board's topic
+    finally:
+        sim.loop_stop()
+        sim.disconnect()

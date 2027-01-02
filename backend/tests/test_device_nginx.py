@@ -102,6 +102,7 @@ def self_signed_server_cert(folder: Path) -> tuple[Path, Path]:
 class Site:
     def __init__(self, folder: Path, authority: device_certs.Authority) -> None:
         self.folder = folder
+        self.authority = authority
         self.backend = ThreadingHTTPServer(("127.0.0.1", 0), Echo)
         threading.Thread(target=self.backend.serve_forever, daemon=True).start()
         self.ports = {"op": free_port(), "enroll": free_port(), "web": free_port()}
@@ -347,3 +348,64 @@ def test_a_visitor_cannot_fake_their_address(site, board):
         "op", "/api/device/clips", cert=op, key=op_key, headers={"X-Forwarded-For": "6.6.6.6"}
     )
     assert seen["forwarded_for"] == "127.0.0.1"
+
+
+# ── the simulator's own HTTPS code (step 1.9) ────────────────────────────────
+def test_the_simulators_https_code_reaches_the_operating_door(site, board, tmp_path):
+    import sys
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    import board_credentials
+
+    op, op_key, *_ = board
+    folder = tmp_path / "board"
+    folder.mkdir()
+    (folder / "operating.pem").write_bytes(op.public_bytes(device_certs.PEM))
+    (folder / "operating.key").write_bytes(
+        op_key.private_bytes(
+            device_certs.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
+        )
+    )
+    loaded = board_credentials.load_board(folder)
+    context = board_credentials.https_context(loaded, site.server_cert)
+    import urllib.request
+
+    url = f"https://127.0.0.1:{site.ports['op']}/api/device/clips"
+    context.check_hostname = False  # the test server is reached by address, not by its name
+    with urllib.request.urlopen(url, context=context, timeout=10) as response:
+        seen = json.loads(response.read())
+    presented = device_identity.verify(
+        seen["device"], tree="operating", trust_file=str(site.authority.operating_trust)
+    )
+    assert presented.serial == "STG-000301"
+
+
+def test_the_simulators_enroll_tool_reaches_the_enrollment_door(site, board, tmp_path, monkeypatch):
+    import sys
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    import board_credentials
+
+    _, _, birth, birth_key = board
+    folder = tmp_path / "board"
+    folder.mkdir()
+    (folder / "birth.pem").write_bytes(birth.public_bytes(device_certs.PEM))
+    (folder / "birth.key").write_bytes(
+        birth_key.private_bytes(
+            device_certs.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
+        )
+    )
+    (folder / "operating.csr").write_text(device_certs.csr_pem("STG-000301"))
+
+    for name in ("NO_PROXY", "no_proxy"):  # never go through a proxy, even if this computer has one
+        monkeypatch.setenv(name, board_credentials.DEFAULT_HOST)
+    real = socket.getaddrinfo
+    monkeypatch.setattr(  # the staging name points at the test server for this test only
+        socket, "getaddrinfo",
+        lambda host, *a, **k: real("127.0.0.1" if host == board_credentials.DEFAULT_HOST else host, *a, **k),
+    )  # fmt: skip
+    status, body = board_credentials.enroll(
+        folder, port=site.ports["enroll"], ca_file=site.server_cert
+    )
+    assert status == 200 and body["path"] == "/api/device/enroll"
+    assert body["enroll"].startswith("-----BEGIN") and body["device"] in (None, "")

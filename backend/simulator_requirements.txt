@@ -2,3 +2,4 @@ aiortc
 pillow
 numpy
 opencv-python
+cryptography

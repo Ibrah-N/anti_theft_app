@@ -658,7 +658,7 @@ DEVICE_KEY=<from POST /api/device/key>
 ```
 - `DEVICE_ID` is hard-coded as **`esp-001`** (`simulator.py`, line 70). The vehicle in the app must use exactly that ID, or the backend logs `Unknown device_id` and drops every message.
 - Uses system CA certs for TLS. If you see `CERTIFICATE_VERIFY_FAILED` on macOS: `pip install certifi && export SSL_CERT_FILE=$(python3 -c "import certifi; print(certifi.where())")`.
-- Extra packages: `pip install -r simulator_requirements.txt` (aiortc, pillow, numpy, opencv-python).
+- Extra packages: `pip install -r simulator_requirements.txt` (aiortc, pillow, numpy, opencv-python<5, paho-mqtt, python-dotenv).
 
 **ESP32 firmware**: host `vigilx.duckdns.org`, port `8883`, user `smartguard`, password `<MQTT_PASSWORD>`. Its TLS root of trust must be **ISRG Root X1** (Let's Encrypt). Device ID must match the vehicle. The camera needs `DEVICE_KEY` for clip uploads.
 

@@ -21,6 +21,7 @@ from pathlib import Path
 from urllib.parse import unquote
 
 from cryptography import x509
+from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
@@ -127,8 +128,26 @@ def decode_header(value: str) -> x509.Certificate:
 
 def verify(header: str, *, tree: str, trust_file: str, now: datetime | None = None) -> Presented:
     """Return who the certificate says it is, or raise IdentityError. `tree` is 'operating' or 'enrollment'."""
+    return verify_certificate(decode_header(header), tree=tree, trust_file=trust_file, now=now)
+
+
+def verify_certificate(
+    cert: x509.Certificate, *, tree: str, trust_file: str, now: datetime | None = None
+) -> Presented:
+    """The full check of one certificate (also used when the factory hands us a newly signed one).
+
+    Whatever a hostile sender puts in it, the only thing that comes out is Presented or IdentityError.
+    """
+    try:
+        return _verify_certificate(cert, tree=tree, trust_file=trust_file, now=now)
+    except (ValueError, UnsupportedAlgorithm, TypeError):
+        raise IdentityError("the certificate could not be read") from None
+
+
+def _verify_certificate(
+    cert: x509.Certificate, *, tree: str, trust_file: str, now: datetime | None
+) -> Presented:
     now = now or datetime.now(UTC)
-    cert = decode_header(header)
     trust = _load_trust(trust_file)
 
     issuer = next(

@@ -21,13 +21,20 @@ class EnrollmentStatus(StrEnum):
     ISSUED = "issued"  # a certificate was made (set by step 1.10)
 
 
+class RequestKind(StrEnum):
+    ENROLLMENT = "enrollment"  # asked with the BIRTH certificate (first time, or after expiry)
+    RENEWAL = "renewal"  # asked with a still-valid OPERATING certificate
+
+
 _STATUS_VALUES = ", ".join(f"'{s.value}'" for s in EnrollmentStatus)
+_KIND_VALUES = ", ".join(f"'{k.value}'" for k in RequestKind)
 
 
 class EnrollmentRequest(Base):
     __tablename__ = "enrollment_requests"
     __table_args__ = (
         CheckConstraint(f"status IN ({_STATUS_VALUES})", name="ck_enrollment_requests_status"),
+        CheckConstraint(f"kind IN ({_KIND_VALUES})", name="ck_enrollment_requests_kind"),
         Index("ix_enrollment_requests_device_status", "device_id", "status"),
     )
 
@@ -41,6 +48,12 @@ class EnrollmentRequest(Base):
     status: Mapped[str] = mapped_column(
         String(20), nullable=False, server_default=EnrollmentStatus.PENDING.value
     )
+    kind: Mapped[str] = mapped_column(
+        String(12), nullable=False, server_default=RequestKind.ENROLLMENT.value
+    )
+    # The signed certificate (public), kept so the board can collect it. Set when status = issued.
+    certificate_pem: Mapped[str | None] = mapped_column(Text, nullable=True)
+    issued_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     ip: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()

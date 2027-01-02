@@ -329,9 +329,38 @@ def test_the_operating_door_serves_only_the_device_api(site, board):
 
 def test_the_enrollment_door_serves_only_enroll(site, board):
     _, _, birth, birth_key = board
-    for path in ("/", "/api/device/clips", "/api/device/enroll/extra", "/api/auth/login"):
+    paths = (
+        "/",
+        "/api/device/clips",
+        "/api/device/enroll/extra",
+        "/api/device/enroll/12/more",
+        "/api/device/enroll/",
+        "/api/device/enroll/1x",
+        "/api/device/renew",
+        "/api/device/renew/12",
+        "/api/auth/login",
+    )
+    for path in paths:
         status, _ = site.request("enroll", path, cert=birth, key=birth_key)
         assert status == 404, path
+
+
+def test_the_enrollment_door_lets_a_board_collect_its_answer(site, board):
+    """Step 1.10: GET /api/device/enroll/<number> reaches the backend with the certificate header."""
+    _, _, birth, birth_key = board
+    status, seen = site.request("enroll", "/api/device/enroll/42", cert=birth, key=birth_key)
+    assert status == 200 and seen["path"] == "/api/device/enroll/42"
+    assert seen["enroll"] and seen["device"] in (None, "")
+
+
+def test_the_operating_door_carries_renewals_and_collection(site, board):
+    op, op_key, *_ = board
+    status, seen = site.request(
+        "op", "/api/device/renew", cert=op, key=op_key, method="POST", body="{}"
+    )
+    assert status == 200 and seen["path"] == "/api/device/renew" and seen["device"]
+    status, seen = site.request("op", "/api/device/renew/7", cert=op, key=op_key)
+    assert status == 200 and seen["path"] == "/api/device/renew/7"
 
 
 def test_the_enrollment_door_refuses_large_bodies(site, board):

@@ -60,8 +60,8 @@ code arrives with the claim flow (plan step 2.5).
 * **Prototype boards that used the shared password stop working** once the staging broker config is
   updated (and at the production release). To bring one back it needs a registry entry and
   certificates, the same as any new board (`docs/PROVISIONING.md`).
-* **`backend/simulator.py`** still uses the old shared password and port, so it no longer connects.
-  Step 1.9 replaces it with a simulator that behaves as a real device, with certificates.
+* **`backend/simulator.py`** used the old shared password, so it stopped connecting. Since step 1.9 it is
+  a real board that uses a certificate (`docs/SIMULATOR.md`).
 * **The deploy smoke test** no longer registers a vehicle (it cannot invent a board). It checks that a
   made-up board is refused and that nothing is left behind.
 * **Production** is not touched until its release. Its runbooks (`docs/server-setup.md`,

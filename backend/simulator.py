@@ -1,10 +1,11 @@
 # simulator.py
-# Run with: python3 simulator.py
-# Simulates ESP32 publishing sensor, GPS, and status data to Mosquitto broker
-#
-# NOT WORKING since step 1.7: it logs in with the old shared password on the old door, which
-# no longer exists on staging, and its board is not in the registry. Step 1.9 replaces it with a
-# simulator that behaves as a real device (certificate, registered serial). See docs/REGISTRY-GATE.md.
+# Run with:  python3 simulator.py --board ~/vigilx-test-board5
+# A fake vehicle board (ESP32 + camera) that behaves like the REAL one (step 1.9):
+#   * it proves who it is with its CERTIFICATE (operating.pem + operating.key in the board folder),
+#     never with a password or shared key;
+#   * MQTT goes to the broker's certificate door (port 8894), clips to nginx port 8444;
+#   * it talks to STAGING only. It refuses any other address.
+# Setup and explanation: docs/SIMULATOR.md
 
 import asyncio
 import base64
@@ -14,7 +15,6 @@ import json
 import logging
 import os
 import random
-import ssl
 import sys
 import threading
 import time
@@ -38,27 +38,45 @@ from PIL import Image, ImageDraw
 
 from event_recorder import EventRecorder
 
-result = load_dotenv()
-print("DEBUG load_dotenv():", result, "cwd:", os.getcwd(), "file:", __file__)
+load_dotenv()
+
+import board_credentials  # noqa: E402  (after load_dotenv so .env can set the variables below)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s — %(message)s")
 logger = logging.getLogger(__name__)
 
-MQTT_HOST = os.getenv("MQTT_HOST")
-print("DEBUG MQTT_HOST:", repr(MQTT_HOST))
-
-# ── Config ────────────────────────────────────────────────────────────────────
-MQTT_HOST = os.getenv("MQTT_HOST")
-MQTT_PORT = int(os.getenv("MQTT_PORT", 8883))
-MQTT_USERNAME = os.getenv("MQTT_USERNAME")
-MQTT_PASSWORD = os.getenv("MQTT_PASSWORD")
+# ── Who this board is ─────────────────────────────────────────────────────────
+# The certificate names the board (CN=STG-dddddd); that serial IS its identity, everywhere.
+_args = board_credentials.simulator_args()
+_board_dir = _args.board or os.getenv("VIGILX_BOARD_DIR")
+try:
+    if not _board_dir:
+        raise board_credentials.BoardError(
+            "no board folder: run  python3 simulator.py --board <folder>  (docs/SIMULATOR.md)"
+        )
+    BOARD = board_credentials.load_board(_board_dir)
+    # ── Config ────────────────────────────────────────────────────────────────
+    MQTT_HOST = board_credentials.check_target(
+        os.getenv("MQTT_HOST", board_credentials.DEFAULT_HOST)
+    )
+    MQTT_PORT = int(os.getenv("MQTT_PORT", board_credentials.MQTT_PORT))
+    BACKEND_URL = os.getenv("BACKEND_URL", f"https://{MQTT_HOST}:{board_credentials.DEVICE_PORT}")
+    board_credentials.check_target(BACKEND_URL.split("//", 1)[-1].split(":")[0].split("/")[0])
+except board_credentials.BoardError as exc:
+    sys.exit(f"Cannot start: {exc}")
+for _warning in BOARD.warnings:
+    logger.warning(_warning)
+# Optional: a file of trusted server certificates (only for a server that does not use a public CA).
+SERVER_CA = os.getenv("VIGILX_SERVER_CA") or None
 
 # ── TURN (coturn) — same shared secret as backend/app/core/config.py ─────────
 # Used to mint our own short-lived TURN credentials, exactly like the app
 # does via /vehicle/camera/ice-servers, so this simulator exercises the real
 # relay path instead of assuming a direct connection is always possible.
 TURN_SECRET = os.getenv("TURN_SECRET")
-TURN_HOST = os.getenv("TURN_HOST", "vigilx.duckdns.org")
+TURN_HOST = os.getenv(
+    "TURN_HOST", "vigilx.duckdns.org"
+)  # staging shares this coturn server, with its OWN secret
 
 # ── Video source ──────────────────────────────────────────────────────────────
 # "webcam" = your real laptop camera (more realistic test — actual moving
@@ -69,8 +87,8 @@ TURN_HOST = os.getenv("TURN_HOST", "vigilx.duckdns.org")
 CAMERA_SOURCE = os.getenv("CAMERA_SOURCE", "webcam")
 CAMERA_INDEX = int(os.getenv("CAMERA_INDEX", "0"))
 
-# ── Device ID — must match vehicle.device_id in database ─────────────────────
-DEVICE_ID = "esp-001"
+# ── Device ID — the certificate's name; must match vehicle.device_id in the database ─
+DEVICE_ID = BOARD.serial
 
 # ── Command freshness ─────────────────────────────────────────────────────────
 # Matches the app's own 10-second "pending" timeout. A command older than
@@ -103,10 +121,8 @@ TOPIC_WEBRTC_ICE = f"sg/{DEVICE_ID}/webrtc/ice"
 TOPIC_CAMERA_STATE = f"sg/{DEVICE_ID}/camera/state"
 
 # ── Event recording (see event_recorder.py) ──────────────────────────────────
-# BACKEND_URL / DEVICE_KEY: where and how the "camera" uploads event clips.
+# Clips go to BACKEND_URL (nginx port 8444) with the board's certificate.
 # EVENT_AUTO_TRIGGER=true: every simulated zone-open also starts an event clip.
-BACKEND_URL = os.getenv("BACKEND_URL")  # e.g. https://vigilx.duckdns.org
-DEVICE_KEY = os.getenv("DEVICE_KEY")  # vgx_... from POST /api/device/key
 EVENT_AUTO_TRIGGER = os.getenv("EVENT_AUTO_TRIGGER", "false").lower() in ("1", "true", "yes")
 
 # ── GPS coordinates (Bara, KPK) ───────────────────────────────────────────────
@@ -130,13 +146,9 @@ device_state = {
 # ── MQTT client setup ─────────────────────────────────────────────────────────
 client = mqtt.Client(
     mqtt.CallbackAPIVersion.VERSION2,
-    client_id="smartguard_simulator",
+    client_id=f"sim-{DEVICE_ID}",
 )
-client.username_pw_set(MQTT_USERNAME, MQTT_PASSWORD)
-client.tls_set(
-    cert_reqs=ssl.CERT_REQUIRED,
-    tls_version=ssl.PROTOCOL_TLS_CLIENT,
-)
+board_credentials.configure_mqtt(client, BOARD, SERVER_CA)  # certificate, no password
 
 
 # ── Event recorder ────────────────────────────────────────────────────────────
@@ -146,7 +158,12 @@ def publish_camera_state(state: dict):
     client.publish(TOPIC_CAMERA_STATE, json.dumps(state), qos=1)
 
 
-recorder = EventRecorder(DEVICE_ID, publish_camera_state, BACKEND_URL, DEVICE_KEY)
+recorder = EventRecorder(
+    DEVICE_ID,
+    publish_camera_state,
+    BACKEND_URL,
+    board_credentials.https_context(BOARD, SERVER_CA),
+)
 
 
 # ── Callbacks ─────────────────────────────────────────────────────────────────

@@ -162,10 +162,10 @@ with no renewal".
 | 1.4 | Tool that issues certificates from a CSR (birth and operating), see `docs/PROVISIONING.md` | done |
 | **1.5** | **Broker: one login per device, ACLs; two separate trees**, see `docs/BROKER.md` | done |
 | 1.6a | Instant revocation: administrator block/revoke endpoints and the broker's guest list, see `docs/REVOCATION.md` | done |
-| **1.6b** | **Signed revocation list (CRL) for new connections**, see `docs/REVOCATION-CRL.md` | **done in this change** |
+| 1.6b | Signed revocation list (CRL) for new connections, see `docs/REVOCATION-CRL.md` | done |
 | 1.7 | Backend only trusts registered boards; the shared-password device door is removed, see `docs/REGISTRY-GATE.md` | done |
-| **1.8** | **Device HTTP API with client certificates, and the enrollment endpoint**, see `docs/DEVICE-API.md` | **done in this change** |
-| 1.9 | Simulator as a real device | |
+| 1.8 | Device HTTP API with client certificates, and the enrollment endpoint, see `docs/DEVICE-API.md` | done |
+| **1.9** | **The simulator is a real board** (certificate, staging only), see `docs/SIMULATOR.md` | **done in this change** |
 | 1.10 | Renewal and re-enrollment (new step, proven by the simulator) | |
 
 ## 7. Troubleshooting

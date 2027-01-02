@@ -1,8 +1,7 @@
 # event_recorder.py  —  sits next to simulator.py
 #
-# NOT WORKING since step 1.8: it authenticates with the old per-vehicle X-Device-Key, which is gone.
-# Step 1.9 turns the simulator and this recorder into a real device (certificate, port 8444).
-# See docs/DEVICE-API.md.
+# Since step 1.9 this talks to the backend like a real board: with its CERTIFICATE (port 8444),
+# never a shared key. See docs/SIMULATOR.md and docs/DEVICE-API.md.
 #
 # Simulates what the REAL camera firmware will do for EVENT recording:
 #
@@ -17,8 +16,8 @@
 # upload is picked up again on the next start (like a real power cut).
 #
 # Config (environment / .env):
-#   BACKEND_URL              e.g. https://vigilx.duckdns.org      (required for upload)
-#   DEVICE_KEY               the vgx_... key from POST /api/device/key
+#   BACKEND_URL              e.g. https://vigilx-staging.duckdns.org:8444   (required for upload)
+#                            (the certificate itself is given by simulator.py, from the board folder)
 #   EVENT_CLIP_SECONDS       max length of one clip            (default 40; real firmware: 300)
 #   EVENT_SEGMENT_SECONDS    length of one uploaded piece      (default 10; real firmware: 30)
 #   EVENT_COOLDOWN_SECONDS   min gap between two event clips   (default 60)
@@ -29,6 +28,7 @@ import json
 import logging
 import os
 import shutil
+import ssl
 import threading
 import time
 import urllib.error
@@ -55,7 +55,7 @@ class EventRecorder:
         device_id: str,
         publish_state,
         backend_url: str | None,
-        device_key: str | None,
+        ssl_context: ssl.SSLContext | None,
         sd_dir: str | None = None,
         clip_seconds: float | None = None,
         segment_seconds: float | None = None,
@@ -65,7 +65,7 @@ class EventRecorder:
         self.device_id = device_id
         self._publish = publish_state  # callable(dict) -> publishes camera/state on MQTT
         self.backend_url = (backend_url or "").rstrip("/")
-        self.device_key = device_key or ""
+        self.ssl_context = ssl_context  # shows the board's certificate to nginx
         self.sd_dir = Path(sd_dir or os.getenv("SD_DIR", "./sim_sdcard"))
         self.clip_seconds = float(
             clip_seconds if clip_seconds is not None else os.getenv("EVENT_CLIP_SECONDS", 40)
@@ -332,7 +332,7 @@ class EventRecorder:
             self._wake_uploader.clear()
             if self._closed:
                 return
-            if self._streaming or self._recording or not self.backend_url or not self.device_key:
+            if self._streaming or self._recording or not self.backend_url:
                 continue
             did_work = False
             for d in self._pending():
@@ -358,12 +358,10 @@ class EventRecorder:
         timeout: float = 60,
     ):
         req = urllib.request.Request(self.backend_url + path, data=body, method=method)
-        req.add_header("X-Device-Id", self.device_id)
-        req.add_header("X-Device-Key", self.device_key)
         for k, v in (headers or {}).items():
             req.add_header(k, v)
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as r:
+            with urllib.request.urlopen(req, timeout=timeout, context=self.ssl_context) as r:
                 return r.status, json.loads(r.read() or b"{}")
         except urllib.error.HTTPError as e:
             raw = e.read()
@@ -396,7 +394,9 @@ class EventRecorder:
                 {"Content-Type": "application/json"},
             )
             if code == 401:
-                logger.error("⬆️  Backend rejected the device key (401) — check DEVICE_KEY")
+                logger.error(
+                    "⬆️  Backend rejected the certificate (401): is the board registered and its certificate valid?"
+                )
                 return False
             if code != 200:
                 logger.warning(f"⬆️  start failed {code}: {body}")
